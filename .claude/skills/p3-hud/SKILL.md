@@ -21,7 +21,7 @@ description: 先把跑鞋、天气和透明层规格记进 logs/program.json（-
 
 ## 阶段一：记录 HUD 规格（`hud-record`）
 
-先探测时间（不改 `todo.md`）；**只要存在 `open`/`open-*` 原片，在 `layout`/`freeze` 前必跑一次 `detect_watch_beep.py`**（仅约 2 秒）。检出开表「滴」声时立刻 `calibrate` 校准全片时钟（校准后跨开表刻的片段会自动切开：开表前无 HUD、开表刻起立刻出 HUD）；未检出再按默认 `file-modified` 继续：
+先探测时间（不改 `todo.md`）；**有 `open`/`open-*` 原片时，`layout`/`freeze` 前必跑 `detect_watch_beep.py`**（约 2 秒）。检出开表「滴」声即 `calibrate` 校准全片时钟（跨开表刻自动切开，开表刻起出 HUD）；未检出按默认 `file-modified` 继续：
 
 ```bash
 .venv/bin/python tools/hud/probe_video_times.py \

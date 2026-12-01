@@ -26,7 +26,7 @@ description: 发布收尾：用户说「可以发了」时打包 upload/；给�
 
 跑完核对 `logs/todo.md`（`pack-upload: done`，并在 `logs/pack-sha256.txt` 写好成片 SHA-256）。核对 `upload/` 含：标题烧字 `.mp4`、三封面（4:3 / 3:4 / 16:9）、`subtitles.srt`。
 
-- **默认发布分工**：打包 `pack-upload: done` 后，用户发抖音，Agent 经 **GCS 暂存** 并行触发 `/p3-youtube`（`youtube_cloud.py upload`）与 `/p3-bilibili`（`bilibili_cloud.py upload`，复用同一份 `staging/<slug>/video.mp4`）。云端任一平台失败时只报告日志与原因，**禁止未经用户同意擅自回退到 Mac 本机直传**。
+- **默认分工**：打包后用户发抖音，Agent 经 GCS 并行触发 `/p3-youtube` 与 `/p3-bilibili`（共用 `staging/<slug>/video.mp4`）。云端失败只报日志停下，**禁止未经同意回退 Mac 本机直传**。
 - 简介按 `plan.md`「### B 站」「### YouTube」各抄各的。
 - **抖音（第三平台，不挡 `published`）**：成片用 `upload/` 那份，正文抄 `plan.md`「抖音」栏，话题页内点选（≤5）；短链拿到后补写 `episode.md`「抖音：」。
 - 还要短视频才提 `/p3-jianying`。
