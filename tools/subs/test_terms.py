@@ -60,6 +60,36 @@ def test_ensure_wav_from_mp4():
         assert sc.ensure_wav(mp4) == wav  # 第二次复用
 
 
+def test_ensure_wav_from_edl():
+    import shutil
+    import subprocess
+    import wave
+    if not shutil.which("ffmpeg"):
+        return
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        raw = root / "raw"
+        prev = root / "preview"
+        raw.mkdir()
+        prev.mkdir()
+        clip = raw / "2026-12-01-open.mp4"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2", str(clip)], check=True)
+        edl = prev / "2026-12-01-review-preview.edl"
+        edl.write_text("# mpv EDL v0\n../raw/2026-12-01-open.mp4,0.0,0.5\n../raw/2026-12-01-open.mp4,1.0,0.5\n", encoding="utf-8")
+        wav = sc.ensure_wav(edl)
+        assert wav == root / "asr" / "2026-12-01-run-final.wav" and wav.is_file()
+        with wave.open(str(wav), "rb") as w:
+            assert w.getframerate() == sc.SR and w.getnchannels() == 1
+            dur = w.getnframes() / w.getframerate()
+            assert 0.9 <= dur <= 1.1, f"unexpected duration {dur}"
+        assert sc.ensure_wav(edl) == wav  # 第二次复用
+        import os
+        old_mtime = clip.stat().st_mtime
+        os.utime(wav, (old_mtime - 10, old_mtime - 10))
+        wav2 = sc.ensure_wav(edl)
+        assert wav2 == wav and wav2.stat().st_mtime >= old_mtime  # 原片更新会重抽
+
+
 def test_cap_prompt():
     long = "、".join(f"专名{i:02d}" for i in range(60))
     out = sc.cap_prompt(long)

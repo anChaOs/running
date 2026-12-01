@@ -165,7 +165,7 @@ def merge_cut_fixes(groups: list[list]) -> list[list]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--audio", required=True, help="asr/YYYY-MM-DD-run-final.wav（16k 单声道）；也可直接给成片 .mp4，自动抽到 asr/")
+    ap.add_argument("--audio", required=True, help="asr/YYYY-MM-DD-run-final.wav（16k 单声道）；也可直接给 preview/*-review-preview.edl 或成片 .mp4，自动抽到 asr/")
     ap.add_argument("--txt", required=True, help="episodes/YYYY-MM-DD-slug/subtitles.txt")
     ap.add_argument("--prompt", help="专名表；不传就读 --txt 同目录 episode.md 的「专名：」一行；--prompt \"\" 不用提示")
     ap.add_argument("--model-dir", default=str(sc.DEFAULT_MODEL_DIR))
@@ -179,9 +179,9 @@ def main() -> int:
 
 
 def _media_dir_from_audio(audio: Path) -> Path:
-    """wav 在 <media>/asr/，成片 mp4 在 <media>/。不另起一套目录。"""
+    """wav 在 <media>/asr/，审片清单在 <media>/preview/，成片 mp4 在 <media>/。不另起一套目录。"""
     path = audio.expanduser()
-    if path.parent.name == "asr":
+    if path.parent.name in ("asr", "preview"):
         return path.parent.parent
     return path.parent
 
