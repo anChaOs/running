@@ -236,8 +236,6 @@ def ensure_wav(src: Path) -> Path:
         media_dir = src.parent.parent if src.parent.name == "preview" else src.parent
         stem = src.stem[:-len("-review-preview")] + "-run-final" if src.stem.endswith("-review-preview") else src.stem
         wav = media_dir / "asr" / (stem + ".wav")
-        if wav.is_file() and wav.stat().st_mtime >= src.stat().st_mtime:
-            return wav
         rows: list[tuple[Path, float, float]] = []
         for raw_line in src.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -247,40 +245,50 @@ def ensure_wav(src: Path) -> Path:
             if len(parts) < 3:
                 continue
             clip_path = (src.parent / parts[0]).resolve()
+            if not clip_path.is_file():
+                raise FileNotFoundError(f"EDL 引用的原片不存在: {clip_path}")
             rows.append((clip_path, float(parts[1]), float(parts[2])))
         if not rows:
             raise ValueError(f"EDL 中没有有效片段: {src}")
+        latest_mtime = max(src.stat().st_mtime, *(p.stat().st_mtime for p, _, _ in rows))
+        if wav.is_file() and wav.stat().st_mtime >= latest_mtime:
+            return wav
         import tempfile
         wav.parent.mkdir(parents=True, exist_ok=True)
         print(f"[asr] 按 EDL 抽音频 {src.name} ({len(rows)} 段) → asr/{wav.name}", file=sys.stderr)
         tmp_wav = wav.with_suffix(".wav.part")
-        with tempfile.TemporaryDirectory(prefix="edl-wav-") as tmp:
-            tmp_dir = Path(tmp)
-            concat_lines: list[str] = []
-            for idx, (clip_path, start_s, length_s) in enumerate(rows):
-                seg = tmp_dir / f"{idx:04d}.wav"
+        try:
+            with tempfile.TemporaryDirectory(prefix="edl-wav-") as tmp:
+                tmp_dir = Path(tmp)
+                concat_lines: list[str] = []
+                for idx, (clip_path, start_s, length_s) in enumerate(rows):
+                    seg = tmp_dir / f"{idx:04d}.wav"
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-loglevel", "error",
+                            "-i", str(clip_path),
+                            "-ss", f"{start_s:.6f}", "-t", f"{length_s:.6f}",
+                            "-vn", "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le",
+                            str(seg),
+                        ],
+                        check=True,
+                    )
+                    escaped = str(seg).replace("'", "'\\''")
+                    concat_lines.append(f"file '{escaped}'")
+                concat_txt = tmp_dir / "concat.txt"
+                concat_txt.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
                 subprocess.run(
                     [
                         "ffmpeg", "-y", "-loglevel", "error",
-                        "-ss", f"{start_s:.6f}", "-t", f"{length_s:.6f}",
-                        "-i", str(clip_path),
-                        "-vn", "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le",
-                        str(seg),
+                        "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                        "-c", "copy", "-f", "wav", str(tmp_wav),
                     ],
                     check=True,
                 )
-                concat_lines.append(f"file '{seg}'")
-            concat_txt = tmp_dir / "concat.txt"
-            concat_txt.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-loglevel", "error",
-                    "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-                    "-c", "copy", "-f", "wav", str(tmp_wav),
-                ],
-                check=True,
-            )
-        tmp_wav.replace(wav)
+            tmp_wav.replace(wav)
+        except BaseException:
+            tmp_wav.unlink(missing_ok=True)
+            raise
         return wav
     wav = src.parent / "asr" / (src.stem + ".wav")
     if wav.is_file() and wav.stat().st_mtime >= src.stat().st_mtime:

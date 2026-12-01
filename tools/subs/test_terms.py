@@ -83,6 +83,11 @@ def test_ensure_wav_from_edl():
             dur = w.getnframes() / w.getframerate()
             assert 0.9 <= dur <= 1.1, f"unexpected duration {dur}"
         assert sc.ensure_wav(edl) == wav  # 第二次复用
+        import os
+        old_mtime = clip.stat().st_mtime
+        os.utime(wav, (old_mtime - 10, old_mtime - 10))
+        wav2 = sc.ensure_wav(edl)
+        assert wav2 == wav and wav2.stat().st_mtime >= old_mtime  # 原片更新会重抽
 
 
 def test_cap_prompt():
