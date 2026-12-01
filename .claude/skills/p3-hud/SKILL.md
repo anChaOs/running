@@ -21,13 +21,13 @@ description: 先把跑鞋、天气和透明层规格记进 logs/program.json（-
 
 ## 阶段一：记录 HUD 规格（`hud-record`）
 
-先探测时间（不改 `todo.md`）；若相机时钟有漂移，或在 `open`/`open-*` 中喊「开表」按手表，**在 `layout`/`freeze` 前**检测高驰开表提示音并校准全片时钟（校准后跨开表刻的片段会自动切开：开表前无 HUD、开表刻起立刻出 HUD）：
+先探测时间（不改 `todo.md`）；**只要存在 `open`/`open-*` 原片，在 `layout`/`freeze` 前必跑一次 `detect_watch_beep.py`**（仅约 2 秒）。检出开表「滴」声时立刻 `calibrate` 校准全片时钟（校准后跨开表刻的片段会自动切开：开表前无 HUD、开表刻起立刻出 HUD）；未检出再按默认 `file-modified` 继续：
 
 ```bash
 .venv/bin/python tools/hud/probe_video_times.py \
   ~/Movies/running-content/YYYY-MM-DD-slug/raw/YYYY-MM-DD-run-a.mp4
 
-# 可选：检测 COROS 开表「滴」声并校准时钟（也可手填 --at <秒> 或 --offset <秒>）
+# 必查（有 open 原片时）：检测 COROS 开表「滴」声并校准时钟（也可手填 --at <秒> 或 --offset <秒>）
 .venv/bin/python tools/hud/detect_watch_beep.py \
   --video ~/Movies/running-content/YYYY-MM-DD-slug/raw/YYYY-MM-DD-open.mp4 \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug

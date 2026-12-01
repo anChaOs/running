@@ -1,18 +1,19 @@
 ---
 name: p3-bilibili
-description: 用 tools/publish/bilibili_upload.py 把本期 upload/ 成片双封面投到 B 站（16:9 cover + 4:3 cover43）。biliup 单封面 4:3 只作备选。用户说 B 站上传、biliup、投 B 站、自动发 B 站时用。独立于 p3-publish：本 skill 只负责投稿拿 BV；双链齐后走 p3-publish。
+description: 默认用 tools/publish/bilibili_cloud.py 经 GCS + Cloud Run Job（us-west1 + ws 海外加速）把本期 upload/ 成片双封面投到 B 站（16:9 cover + 4:3 cover43），并与 p3-youtube 共用 GCS staging 并行触发。本机 bilibili_upload.py 与 biliup 只作用户明确同意后的手动备选。用户说 B 站上传、biliup、投 B 站、自动发 B 站时用。独立于 p3-publish：本 skill 只负责投稿拿 BV；双链齐后走 p3-publish。
 ---
 
 # B 站自动投稿
 
-默认用 `tools/publish/bilibili_upload.py` 走 Web UPOS，一次提交两张封面：`cover` 是 `cover-16x9-1920x1080.jpg`，`cover43` 是 `cover-4x3-1920x1440.jpg`。Cookie 仍是 biliup 扫码得到的 `cookies.json`（CSRF 用 `bili_jct`）。
+**默认且必须走云端 GCS + Cloud Run Job（`tools/publish/bilibili_cloud.py`）**：与 `/p3-youtube` 复用同一份 `gs://<bucket>/staging/<slug>/video.mp4` 并行触发，在 `us-west1` 走官方海外加速 `ws` 线路（`upcdntxa`），一次提交双封面（`cover` = 16:9，`cover43` = 4:3），触发后 Mac 可立刻合盖断网。
 
-biliup 单封面留作备选：只传 4:3。Web `add/v3` 不可用、或 UPOS 线路证书失败且换线仍不行时再用。
+本机直传 `tools/publish/bilibili_upload.py` 与 `biliup` 单封面**仅作手动备选**。
 
 本 skill **只上传**，不写 `published`、不合 PR、不拷复盘日志、不清临时。
 
 ## 不要做的事
 
+- **严禁未经用户明确同意擅自回退到 Mac 本机直传（`bilibili_upload.py` / `biliup`）**：云端任务失败时只报告日志与原因并停下，等用户决定修复云端还是切本机
 - 缺成片、缺 16:9 或 4:3 任一张封面、简介超过 2000 个 Unicode 码位、标题超过 80 个码位、标签超过 10 个或单条超过 20 个码位、cookie 缺失或 `expires` 已过期时，不要硬传
 - biliup 备选只收一张封面，用 `cover-4x3-1920x1440.jpg`。16:9 只在默认脚本里当 `cover`
 - 不要再推荐官方个人开放平台 / 企业入驻当投稿路径（死路）

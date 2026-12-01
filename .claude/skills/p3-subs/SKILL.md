@@ -48,6 +48,7 @@ description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句�
 
 ## 阶段二：用户说「改好了」→ 对口型与确认
 
+0. **按空格切行（如用户提出）**：用户在校对 `subtitles.txt` 时常通过空格标示换行。若用户说「按空格切行」，在 `force_align.py` 前按空格拆分字幕条（保留数字/英文间正常空格如 `30 31度`，合并明显手误断词），切条只断开不改字。
 1. **强制对齐**（只改时间、不改字；`interp`/`unanchored` 必须对着音频核对）：
    ```bash
    .venv/bin/python tools/subs/force_align.py \
