@@ -631,6 +631,10 @@ def ensure_clip_source_sync(table: dict, media_dir: Path, clip_rel: str) -> dict
     """若旧时间表的 source_sync 还没收录某个原片（如 open），从磁盘探测补进。"""
     if any(row["clip"] == clip_rel for row in table.get("source_sync", [])):
         return table
+    import sys
+    ingest_dir = str(Path(__file__).resolve().parent / "ingest")
+    if ingest_dir not in sys.path:
+        sys.path.insert(0, ingest_dir)
     import ingest_run_media as ingest
 
     fits = media_layout.find_fits(media_dir)

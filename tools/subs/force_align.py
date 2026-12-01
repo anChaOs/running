@@ -286,9 +286,9 @@ def main() -> int:
 
 
 def _media_dir_from_audio(audio: Path) -> Path:
-    """wav 在 <media>/asr/，成片 mp4 在 <media>/。不另起一套目录。"""
+    """wav 在 <media>/asr/，审片清单在 <media>/preview/，成片 mp4 在 <media>/。不另起一套目录。"""
     path = audio.expanduser()
-    if path.parent.name == "asr":
+    if path.parent.name in ("asr", "preview"):
         return path.parent.parent
     return path.parent
 
