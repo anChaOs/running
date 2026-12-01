@@ -24,8 +24,10 @@ from typing import Any
 import requests
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = Path(__file__).resolve()
+if len(_HERE.parents) > 1:
+    sys.path.insert(0, str(_HERE.parents[1]))
+sys.path.insert(0, str(_HERE.parent))
 try:
     import log_timeline  # noqa: E402
     import pack_upload  # noqa: E402
@@ -36,7 +38,7 @@ except ImportError:  # Cloud Run Job container only ships bilibili_upload.py
     todo_list = None  # type: ignore[assignment]
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = _HERE.parents[2] if len(_HERE.parents) > 2 else _HERE.parent
 DEFAULT_COOKIE = Path("~/Movies/running-content/.biliup/cookies.json")
 COVER_UP_URL = "https://member.bilibili.com/x/vu/web/cover/up"
 PREUPLOAD_URL = "https://member.bilibili.com/preupload"
