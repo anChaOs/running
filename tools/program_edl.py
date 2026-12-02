@@ -13,12 +13,14 @@ schema version 1
   再加上 source_sync.offset_s 才是 FIT 时间。绝不拿 program 时间去查 FIT。
 - overlays[]: 贴图。asset、program_start_s、program_end_s，可带 x/y/width/opacity/fade。
   手写的图必须带上量取时的成片时长；对不上，或之后时间表变了，就拒绝导出。
-- transitions[]: 只在导出时做。两种，不要混：
-  xfade：冷开场进第一段跑、最后一段跑进 close。at_program_s 等于下一段的
-  program_start_s，两段重叠 duration_s（默认 0.2s），成片因此变短。
-  wind：不同原片的跑步段接缝。不重叠、不缩短总时长。duration_s 默认 0.08s，
-  导出时落到整数帧，把上一段的尾巴和下一段的开头换成风刮，并在接缝前叠 whoosh。
-  同一条原片上的句间刀仍是硬切。插入段默认硬切；insert.transition 为 wind 或 xfade 才过渡。
+- transitions[]: 只在导出时做。
+  wind（默认唯一转场）：换原片或冷开场进正片的接缝（lead→open、open→run、run→run、run→close）。
+  不重叠、不缩短总时长。duration_s 默认 0.23s（30fps 下单侧 7 帧、总 14 帧零黑边无缝甩镜），
+  并在接缝中心对齐 whoosh 峰值。同一条原片上的句间刀和插入段默认硬切；insert.transition 为 wind 或 xfade 才过渡。
+  xfade（仅兼容旧表或显式指定 xfade_s > 0 / insert.transition=xfade 时生效）：两段重叠 duration_s，成片变短。
+- transition_overrides{}: 可选，默认 {}。key 是接缝后段的 before_id。
+  "cut" 抑制自动 wind，强制硬切；"wind" 或 {"type": "wind", "duration_s": <秒>} 在该接缝生成 wind，
+  同原片也允许。没写 duration_s 时用 wind_s。这两种覆盖都不改变成片时长，也不把 subs_stale 设为 true。
 - inserts[]: 外部视频或图文。不套跑步 HUD，只把后面的成片时间往后推。
 - lead: 可选。冷开场若取自某段跑步原片，写在这里，用那段自己的原片时间画 HUD。
 - hud: 记录鞋、天气、透明层规格。recorded=true 表示只记了数据，还没渲。
@@ -38,8 +40,8 @@ import todo_list
 
 VERSION = 1
 PROGRAM_FILENAME = "program.json"
-XFADE_S = 0.2
-WIND_S = 0.08
+XFADE_S = 0.0
+WIND_S = 0.23
 DEFAULT_OVERLAY_PROFILE = "qtrle"
 # 手写贴图允许的成片时长误差。小于一次 0.2s xfade，大于容器时长的零头。
 OVERLAY_DURATION_TOLERANCE_S = 0.15
@@ -65,6 +67,7 @@ def empty_program(episode: str) -> dict:
         "program": [],
         "overlays": [],
         "transitions": [],
+        "transition_overrides": {},
         "inserts": [],
         "lead": None,
         "xfade_s": XFADE_S,
@@ -473,26 +476,69 @@ def default_fades(segments: list[dict], xfade: float) -> list[float]:
     return fades
 
 
-def wind_seams(placed: list[dict], wind_s: float) -> list[dict]:
-    """不同原片的跑步段接缝记风刮。同一条原片的句间刀、以及没点名的插入段，保持硬切。"""
-    if wind_s <= 0:
+def _parse_transition_override(value: object) -> tuple[str, float | None]:
+    """把一条覆盖读成 ("cut", None) 或 ("wind", duration_s | None)。"""
+    if value == "cut":
+        return "cut", None
+    if value == "wind":
+        return "wind", None
+    if isinstance(value, dict) and value.get("type") == "wind":
+        if set(value) - {"type", "duration_s"}:
+            raise ValueError(f"invalid transition override: {value!r}")
+        if "duration_s" not in value:
+            return "wind", None
+        duration = _finite(value["duration_s"], "duration_s")
+        if duration <= 0:
+            raise ValueError("duration_s must be > 0")
+        return "wind", duration
+    raise ValueError(f"invalid transition override: {value!r}")
+
+
+def wind_seams(
+    placed: list[dict],
+    wind_s: float,
+    *,
+    lead_id: str | None = None,
+    exclude_ids: set[str] | None = None,
+    overrides: dict | None = None,
+) -> list[dict]:
+    """换原片或冷开场进正片的接缝统一记风刮。同原片句间刀及未指定转场的插入段保持硬切。
+
+    overrides 按 before_id 覆盖：cut 抑制这条接缝的 wind；wind，或带 duration_s 的 wind，
+    在这条接缝生成风刮，同原片也允许。没写 duration_s 时用 wind_s。
+    """
+    chosen = overrides or {}
+    if wind_s <= 0 and not chosen:
         return []
+    excluded = exclude_ids or set()
     seams = []
     for index in range(1, len(placed)):
         prev, seg = placed[index - 1], placed[index]
-        explicit = seg["type"] == "insert" and seg.get("transition") == "wind"
-        auto = (
-            prev["type"] == "run"
-            and seg["type"] == "run"
-            and prev["clip"] != seg["clip"]
-        )
-        if not explicit and not auto:
+        if seg["id"] in excluded:
             continue
+        forced: tuple[str, float | None] | None = None
+        if seg["id"] in chosen:
+            try:
+                forced = _parse_transition_override(chosen[seg["id"]])
+            except ValueError:
+                forced = None
+        if forced is not None and forced[0] == "cut":
+            continue
+        duration = float(wind_s if forced is None or forced[1] is None else forced[1])
+        if duration <= 0:
+            continue
+        if forced is None:
+            explicit = seg["type"] == "insert" and seg.get("transition") == "wind"
+            not_insert = prev["type"] != "insert" and seg["type"] != "insert"
+            lead_boundary = lead_id is not None and prev["id"] == lead_id
+            auto = not_insert and (prev["clip"] != seg["clip"] or lead_boundary)
+            if not explicit and not auto:
+                continue
         seams.append(
             {
                 "type": "wind",
                 "at_program_s": float(seg["program_start_s"]),
-                "duration_s": float(wind_s),
+                "duration_s": duration,
                 "before_id": seg["id"],
             }
         )
@@ -572,7 +618,62 @@ def _rebuild(table: dict) -> dict:
     wind_s = float(table.get("wind_s") if table.get("wind_s") is not None else WIND_S)
     placed, overlaps = reflow(segments, default_fades(segments, xfade))
     table["program"] = placed
-    table["transitions"] = overlaps + wind_seams(placed, wind_s)
+    if table.get("transition_overrides") is None:
+        table["transition_overrides"] = {}
+    overrides = table.get("transition_overrides") or {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    overlap_ids = {item["before_id"] for item in overlaps}
+    lead_id = (table.get("lead") or {}).get("id")
+    table["transitions"] = overlaps + wind_seams(
+        placed, wind_s, lead_id=lead_id, exclude_ids=overlap_ids, overrides=overrides
+    )
+    return table
+
+
+def set_transition_override(
+    table: dict,
+    before_id: str,
+    kind: str | None,
+    duration_s: float | None = None,
+) -> dict:
+    """覆盖一条接缝。kind 为 None 时清掉该 before_id 的覆盖，并重算 transitions。
+
+    wind 与 cut 都不改变成片时长，所以不把 subs_stale 设为 True。
+    before_id 必须是 program 里除第一段以外的片段。
+    """
+    program = list(table.get("program") or [])
+    ids = [seg["id"] for seg in program]
+    if before_id not in ids:
+        raise ValueError(f"before_id {before_id} is not in the program")
+    if ids[0] == before_id:
+        raise ValueError(f"before_id {before_id} is the first segment and has no seam")
+    raw = table.get("transition_overrides")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("transition_overrides must be an object")
+    overrides = dict(raw)
+    if kind is None:
+        if duration_s is not None:
+            raise ValueError("clearing a transition override does not take duration_s")
+        overrides.pop(before_id, None)
+    elif kind == "cut":
+        if duration_s is not None:
+            raise ValueError("cut override does not take duration_s")
+        overrides[before_id] = "cut"
+    elif kind == "wind":
+        if duration_s is None:
+            overrides[before_id] = "wind"
+        else:
+            duration = _finite(duration_s, "duration_s")
+            if duration <= 0:
+                raise ValueError("duration_s must be > 0")
+            overrides[before_id] = {"type": "wind", "duration_s": duration}
+    else:
+        raise ValueError(f"unknown transition override: {kind}")
+    table["transition_overrides"] = overrides
+    _rebuild(table)
     return table
 
 
@@ -794,6 +895,7 @@ def validate(table: dict, *, require_frozen: bool = False, check_subs_stale: boo
         pass
     elif not _transitions_close(table.get("transitions", []), expected_transitions):
         problems.append("transitions do not match the program layout")
+    problems.extend(_transition_override_problems(table))
     for seg in program:
         if seg["type"] == "insert" and seg.get("hud"):
             problems.append(f"insert {seg['id']} cannot carry a running HUD")
@@ -830,7 +932,27 @@ def validate(table: dict, *, require_frozen: bool = False, check_subs_stale: boo
     return problems
 
 
+def _transition_override_problems(table: dict) -> list[str]:
+    raw = table.get("transition_overrides", {})
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        return ["transition_overrides must be an object"]
+    ids = [seg.get("id") for seg in table.get("program", [])]
+    found: list[str] = []
+    for key, value in raw.items():
+        if not ids or key not in ids or key == ids[0]:
+            found.append(f"transition override {key} does not sit on a seam")
+            continue
+        try:
+            _parse_transition_override(value)
+        except ValueError as exc:
+            found.append(str(exc))
+    return found
+
+
 def _expected_layout(table: dict) -> tuple[list[dict], list[dict]]:
+    raw_overrides = table.get("transition_overrides") or {}
     scratch = {
         "source_sync": table.get("source_sync", []),
         "keeps": table.get("keeps", []),
@@ -838,6 +960,7 @@ def _expected_layout(table: dict) -> tuple[list[dict], list[dict]]:
         "inserts": table.get("inserts", []),
         "xfade_s": table.get("xfade_s", XFADE_S),
         "wind_s": table.get("wind_s", WIND_S),
+        "transition_overrides": raw_overrides if isinstance(raw_overrides, dict) else {},
         "program": [],
         "transitions": [],
     }
@@ -1207,6 +1330,15 @@ def main(argv: list[str] | None = None) -> int:
     ins_p.add_argument("--after-id", required=True)
     ins_p.add_argument("--transition", choices=("cut", "wind", "xfade"), default="cut")
 
+    trans_p = sub.add_parser(
+        "transition",
+        help="Override one seam (cut or wind) without changing program duration",
+    )
+    trans_p.add_argument("--before", required=True, help="before_id: the segment this seam leads into")
+    trans_p.add_argument("--type", choices=("cut", "wind"))
+    trans_p.add_argument("--duration", type=float, help="Wind seconds; only with --type wind")
+    trans_p.add_argument("--clear", action="store_true", help="Remove the override for --before")
+
     ov_p = sub.add_parser("overlay")
     ov_p.add_argument("--asset", required=True)
     ov_p.add_argument("--start", type=float, required=True)
@@ -1354,6 +1486,20 @@ def main(argv: list[str] | None = None) -> int:
                 "transition": args.transition,
             }))
             todo_list.clear_prep(media)
+        elif args.cmd == "transition":
+            if args.clear and (args.type is not None or args.duration is not None):
+                raise SystemExit("transition --clear does not take --type or --duration")
+            if not args.clear and args.type is None:
+                raise SystemExit("transition needs --type cut|wind or --clear")
+            if args.duration is not None and args.type != "wind":
+                raise SystemExit("--duration only applies to --type wind")
+            table = load_media(media)
+            save(media, set_transition_override(
+                table,
+                args.before,
+                None if args.clear else args.type,
+                duration_s=None if args.clear else args.duration,
+            ))
         elif args.cmd == "overlay":
             table = load_media(media)
             ov_asset = media_layout.rel_media_path(

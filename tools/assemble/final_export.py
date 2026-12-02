@@ -69,6 +69,10 @@ RAW_CLIP_PARTS = (
 )
 XFADE = 0.2
 WIND = 0.08
+WHOOSH_PEAK_RATIO = 0.42
+WHIP_POWER = 4.0
+WHIP_BLUR_RADIUS = 135
+WHIP_BLUR_EXP = 1.6
 WHOOSH_PATH = Path(__file__).resolve().parent / "sfx" / "whoosh.wav"
 SUBTITLE_FONTS_DIR = TOOLS_DIR / "hud" / "fonts"
 SUBTITLE_FONT_FILE = SUBTITLE_FONTS_DIR / "SourceHanSansSC-Heavy.otf"
@@ -354,7 +358,46 @@ def wind_chain(src: str, dst: str, duration: float, width: int, height: int, fps
     )
 
 
-def mix_whoosh(audio_label: str, whoosh_index: int, delays_ms: list[int], volume: float = 0.85) -> str:
+def whip_chain(
+    tail_a: str,
+    head_b: str,
+    dst: str,
+    wind_n: int,
+    width: int,
+    height: int,
+    fps: int,
+    *,
+    power: float = WHIP_POWER,
+    blur_radius: int = WHIP_BLUR_RADIUS,
+    blur_exp: float = WHIP_BLUR_EXP,
+) -> str:
+    """零黑边无缝甩镜：把上段尾 wind_n 帧和下段头 wind_n 帧合成 2*wind_n 帧横扫。"""
+    total_n = 2 * wind_n
+    p = f"((n+1)/{total_n + 1})"
+    u = f"if(lt({p},0.5),0.5*pow(2*{p},{power}),1-0.5*pow(2*(1-{p}),{power}))"
+    crop_x = f"{width}*(1-({u}))"
+    p_b = f"((N+1)/{total_n + 1})"
+    w_blur = f"pow(sin(PI*{p_b}),{blur_exp})"
+    return ";".join(
+        [
+            f"[{tail_a}]tpad=stop_mode=clone:stop={wind_n},trim=end_frame={total_n},setpts=N/{fps}/TB,settb=1/{fps}[{dst}ae]",
+            f"[{head_b}]tpad=start_mode=clone:start={wind_n},trim=end_frame={total_n},setpts=N/{fps}/TB,settb=1/{fps}[{dst}be]",
+            f"[{dst}be][{dst}ae]hstack=inputs=2,split=2[{dst}ss][{dst}sb0]",
+            f"[{dst}sb0]dblur=angle=0:radius={blur_radius}[{dst}sb]",
+            f"[{dst}ss]crop={width}:{height}:x='{crop_x}':y=0,format=yuv420p,setpts=N/{fps}/TB,settb=1/{fps}[{dst}cs]",
+            f"[{dst}sb]crop={width}:{height}:x='{crop_x}':y=0,format=yuv420p,setpts=N/{fps}/TB,settb=1/{fps}[{dst}cb]",
+            f"[{dst}cs][{dst}cb]blend=all_expr='A*(1-({w_blur}))+B*({w_blur})',format=yuv420p,setpts=N/{fps}/TB,settb=1/{fps},trim=end_frame={total_n}[{dst}]",
+        ]
+    )
+
+
+def whoosh_delay_ms(seam_frame: int, fps: int) -> int:
+    """让 whoosh 音效峰值精准落在接缝帧上。"""
+    peak_s = whoosh_duration_s() * WHOOSH_PEAK_RATIO
+    return max(0, round((frames_to_time(seam_frame, fps) - peak_s) * 1000))
+
+
+def mix_whoosh(audio_label: str, whoosh_index: int, delays_ms: list[int], volume: float = 0.95) -> str:
     if len(delays_ms) == 1:
         delay = delays_ms[0]
         return (
@@ -1064,13 +1107,33 @@ def build_program_filter(
         if any(timeline[index]["hud"] for index in act):
             alpha_at[act_i] = next_input
             next_input += 1
-    wind_out: dict[str, dict] = {}
-    for index, sl in enumerate(timeline[:-1]):
-        nxt = timeline[index + 1]["id"]
-        if nxt in winds:
-            wind_out[sl["id"]] = winds[nxt]
+    act_frames = [sum(int(timeline[index]["frames"]) for index in act) for act in acts]
+    join_wind_n: list[int] = [0] * len(acts)
+    for act_i in range(1, len(acts)):
+        head = timeline[acts[act_i][0]]
+        if int(head["fade_frames"]):
+            continue
+        wind = winds.get(head["id"])
+        if wind:
+            join_wind_n[act_i] = max(1, snap_frames(float(wind["duration_s"]), fps))
+    # 确保每段在分出头尾 wind 帧后至少留 1 帧正文；极短片段按比例收缩或退回硬切。
+    for act_i in range(len(acts)):
+        in_n = join_wind_n[act_i]
+        out_n = join_wind_n[act_i + 1] if act_i + 1 < len(acts) else 0
+        if in_n + out_n >= act_frames[act_i]:
+            avail = max(0, act_frames[act_i] - 1)
+            if in_n and out_n:
+                half = avail // 2
+                join_wind_n[act_i] = min(in_n, half)
+                join_wind_n[act_i + 1] = min(out_n, half)
+            elif in_n:
+                join_wind_n[act_i] = min(in_n, avail)
+            elif out_n:
+                join_wind_n[act_i + 1] = min(out_n, avail)
 
-    act_video: list[str] = []
+    act_head: list[str | None] = []
+    act_body: list[str] = []
+    act_tail: list[str | None] = []
     act_audio: list[str] = []
     for act_i, act in enumerate(acts):
         # 一个 act 的画面已经是一条 select/trim。这里只接音频。标签相同就不要再 concat。
@@ -1092,29 +1155,48 @@ def build_program_filter(
             else:
                 if any(modes_at[index] == "full" for index in act):
                     raise ValueError("a run with several windows cannot use a full-length HUD alpha")
-                frames = sum(int(timeline[index]["frames"]) for index in act)
+                frames = act_frames[act_i]
                 trim = _kept_alpha_trim(float(skips.get(timeline[anchor]["id"], 0.0)), frames / fps)
             parts.append(f"[{alpha_at[act_i]}:v]{trim},fps={fps},format=rgba[ha{anchor}]")
             parts.append(f"[{vlabel}][ha{anchor}]overlay=eof_action=pass:shortest=0:format=auto[vh{anchor}]")
             vlabel = f"vh{anchor}"
-        first, last = timeline[act[0]], timeline[act[-1]]
-        incoming = winds.get(first["id"])
-        outgoing = wind_out.get(last["id"])
-        if incoming or outgoing:
-            wind_n = max(1, snap_frames(float((incoming or outgoing)["duration_s"]), fps))
-            frames = sum(int(timeline[index]["frames"]) for index in act)
-            vlabel = _program_wind_visual(
-                parts, vlabel, frames, wind_n,
-                bool(incoming), bool(outgoing), f"rw{act[0]}", fps, width, height,
-            )
-        act_video.append(vlabel)
+        in_n = join_wind_n[act_i]
+        out_n = join_wind_n[act_i + 1] if act_i + 1 < len(acts) else 0
+        frames = act_frames[act_i]
+        tag = f"rw{act[0]}"
+        if in_n and out_n:
+            parts.append(f"[{vlabel}]split=3[{tag}h][{tag}m][{tag}t]")
+            parts.append(f"[{tag}h]trim=end_frame={in_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}hr]")
+            parts.append(f"[{tag}m]trim=start_frame={in_n}:end_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}body]")
+            parts.append(f"[{tag}t]trim=start_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}tr]")
+            act_head.append(f"{tag}hr")
+            act_body.append(f"{tag}body")
+            act_tail.append(f"{tag}tr")
+        elif out_n:
+            parts.append(f"[{vlabel}]split=2[{tag}m][{tag}t]")
+            parts.append(f"[{tag}m]trim=end_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}body]")
+            parts.append(f"[{tag}t]trim=start_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}tr]")
+            act_head.append(None)
+            act_body.append(f"{tag}body")
+            act_tail.append(f"{tag}tr")
+        elif in_n:
+            parts.append(f"[{vlabel}]split=2[{tag}h][{tag}m]")
+            parts.append(f"[{tag}h]trim=end_frame={in_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}hr]")
+            parts.append(f"[{tag}m]trim=start_frame={in_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}body]")
+            act_head.append(f"{tag}hr")
+            act_body.append(f"{tag}body")
+            act_tail.append(None)
+        else:
+            act_head.append(None)
+            act_body.append(vlabel)
+            act_tail.append(None)
         act_audio.append(alabel)
 
-    vcur, acur = act_video[0], act_audio[0]
+    vcur, acur = act_body[0], act_audio[0]
     whoosh_delays: list[int] = []
     for act_i in range(1, len(acts)):
         head = timeline[acts[act_i][0]]
-        # 段内已经接好。这里只在段和段之间做 xfade 或硬切，offset 仍是下一段第一帧。
+        # 段内已经接好。这里只在段和段之间做 xfade、无缝甩镜或硬切，offset 仍是下一段第一帧。
         # 每段恰好一个切片时，段号就是时间表下标，转场标签和以前逐段拼接相同。
         join = acts[act_i][0] if len(acts) == len(timeline) else act_i
         fade_n = int(head["fade_frames"])
@@ -1123,17 +1205,29 @@ def build_program_filter(
             offset = head["program_start_frame"] / fps
             fade_t = fade_n / fps
             parts.append(
-                f"[{vcur}][{act_video[act_i]}]xfade=transition=fade:duration={fade_t:.6f}:offset={offset:.6f},settb=1/{fps}[vx{join}]"
+                f"[{vcur}][{act_body[act_i]}]xfade=transition=fade:duration={fade_t:.6f}:offset={offset:.6f},settb=1/{fps}[vx{join}]"
             )
             aparts.append(f"[{acur}][{act_audio[act_i]}]acrossfade=d={fade_t:.6f}[ax{join}]")
+        elif join_wind_n[act_i] > 0:
+            wind_n = join_wind_n[act_i]
+            seam = int(head["program_start_frame"])
+            whoosh_delays.append(whoosh_delay_ms(seam, fps))
+            whip_label = f"whip{join}"
+            prev_tail = act_tail[act_i - 1]
+            curr_head = act_head[act_i]
+            assert prev_tail is not None and curr_head is not None
+            parts.append(whip_chain(prev_tail, curr_head, whip_label, wind_n, width, height, fps))
+            parts.append(
+                f"[{vcur}][{whip_label}][{act_body[act_i]}]concat=n=3:v=1:a=0,fps={fps},settb=1/{fps}[vx{join}]"
+            )
+            aparts.append(f"[{acur}][{act_audio[act_i]}]concat=n=2:v=0:a=1[ax{join}]")
         else:
             wind = winds.get(head["id"])
             if wind:
-                wind_n = max(1, snap_frames(float(wind["duration_s"]), fps))
                 seam = int(head["program_start_frame"])
-                whoosh_delays.append(max(0, round(frames_to_time(max(0, seam - wind_n), fps) * 1000)))
+                whoosh_delays.append(whoosh_delay_ms(seam, fps))
             parts.append(
-                f"[{vcur}][{act_video[act_i]}]concat=n=2:v=1:a=0,fps={fps},settb=1/{fps}[vx{join}]"
+                f"[{vcur}][{act_body[act_i]}]concat=n=2:v=1:a=0,fps={fps},settb=1/{fps}[vx{join}]"
             )
             aparts.append(f"[{acur}][{act_audio[act_i]}]concat=n=2:v=0:a=1[ax{join}]")
         vcur, acur = f"vx{join}", f"ax{join}"
@@ -1315,9 +1409,8 @@ def build_program_audio_filter(
         else:
             wind = winds.get(timeline[index]["id"])
             if wind:
-                wind_n = max(1, snap_frames(float(wind["duration_s"]), fps))
                 seam = int(timeline[index]["program_start_frame"])
-                whoosh_delays.append(max(0, round(frames_to_time(max(0, seam - wind_n), fps) * 1000)))
+                whoosh_delays.append(whoosh_delay_ms(seam, fps))
             parts.append(f"[{acur}][{audio_labels[index]}]concat=n=2:v=0:a=1[ax{index}]")
         acur = f"ax{index}"
     if winds and whoosh_delays:

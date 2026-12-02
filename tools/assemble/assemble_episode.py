@@ -373,35 +373,50 @@ def discover(media_dir: Path) -> tuple[Path | None, list[Path], Path | None]:
     return (opens[0] if opens else None, previews, close)
 
 
+WHOOSH_PEAK_RATIO = 0.42
+
+
 def ensure_whoosh(path: Path) -> Path:
-    """合成从左刮到右的短风声，无音调。每次重写，方便改算法。"""
+    """合成从左刮到右的短风声，峰值在 WHOOSH_PEAK_RATIO 处对齐接缝。每次重写，方便改算法。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     sr = 48000
-    dur = 0.26
+    dur = 0.34
+    peak_p = WHOOSH_PEAK_RATIO
+    peak_cut = 1950.0
     n = int(sr * dur)
-    rng = random.Random(5)
+    rng = random.Random(17)
     brown = 0.0
     lp = 0.0
+    hp_prev_x = 0.0
+    hp_prev_y = 0.0
+    hp_alpha = 1.0 / (1.0 + 2.0 * math.pi * 180.0 / sr)
     left_f: list[float] = []
     right_f: list[float] = []
     for i in range(n):
         p = i / n
-        env = (p / 0.10) if p < 0.10 else math.exp(-(p - 0.10) / 0.14)
-        env = (env**1.05) * 0.38
-        white = rng.uniform(-1.0, 1.0)
-        brown = 0.985 * brown + 0.015 * white
-        x = 0.88 * brown + 0.12 * white
-        if p < 0.35:
-            cut = 280.0 + 1100.0 * (p / 0.35)
+        if p < peak_p:
+            u = p / peak_p
+            env = u**2.2
         else:
-            cut = 1380.0 - 900.0 * ((p - 0.35) / 0.65)
+            u = (p - peak_p) / (1.0 - peak_p)
+            env = math.exp(-u * 4.2) * (1.0 - u) ** 0.5
+        white = rng.uniform(-1.0, 1.0)
+        brown = 0.97 * brown + 0.03 * white
+        x = 0.65 * brown + 0.35 * white
+        if p < peak_p:
+            cut = 350.0 + (peak_cut - 350.0) * ((p / peak_p) ** 1.8)
+        else:
+            cut = peak_cut - (peak_cut - 420.0) * (((p - peak_p) / (1.0 - peak_p)) ** 0.85)
         alpha = 1.0 - math.exp(-2.0 * math.pi * cut / sr)
         lp = lp + alpha * (x - lp)
-        pan = p**0.85
-        left_f.append(env * lp * (1.05 - 0.80 * pan))
-        right_f.append(env * lp * (0.25 + 0.80 * pan))
+        hp = hp_alpha * (hp_prev_y + lp - hp_prev_x)
+        hp_prev_x = lp
+        hp_prev_y = hp
+        pan = p**0.9
+        left_f.append(env * hp * (1.05 - 0.85 * pan))
+        right_f.append(env * hp * (0.20 + 0.85 * pan))
     peak = max(max(abs(v) for v in left_f), max(abs(v) for v in right_f)) or 1.0
-    gain = 0.20 / peak
+    gain = 0.24 / peak
     samples = array("h")
     for a, b in zip(left_f, right_f, strict=True):
         samples.append(max(-32767, min(32767, int(a * gain * 32767))))

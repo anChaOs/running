@@ -67,8 +67,15 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 
 `logs/program.json` 管两套时钟：`source_sync`（原片对 FIT 偏移，HUD 永远按原片取样）和 `program`（成片时间线）。预览与 `final_export.py` 共用同一张表（schema 见 `tools/program_edl.py`）。
 
-- `xfade`：冷开场进首段跑、末段跑进 close，默认 0.2s 重叠（成片变短）。
-- `wind`：不同原片的跑步段接缝，默认 0.08s 不缩短总时长（导出时画风刮 + `whoosh.wav`，预览为硬切）。同原片句间刀和插入段默认硬切。
+- **默认**：换原片，或冷开场进正片（`lead → open`、`open → run-*`、`run-a → run-b`、`run-* → close`），接缝走 `wind`。默认 `0.23s`（30fps 下单侧 7 帧 / 总 14 帧零黑边无缝甩镜，峰值对齐 `whoosh.wav`），不缩短总时长，预览清单仍是硬切。同原片句间刀和插入段默认硬切。叠化 `xfade` 只在旧表或显式指定时生效。
+- **自由度**：审片或排表时，按这条接缝的语义连贯度和情绪节奏决定要不要改默认。情绪沉、上下句咬得很紧，改成硬切；节奏紧，把甩镜压到 `0.10–0.13s`。
+  ```bash
+  .venv/bin/python tools/program_edl.py \
+    --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
+    transition --before <seg_id> --type cut|wind [--duration <秒>]
+  ```
+  `--clear` 删掉这一条覆盖，接缝回到默认。`wind` 和 `cut` 都不改成片时长，也不把字幕标成过期。
+- **冷开场**：优先取完整原句，保留自然呼吸。只在明显口误或超长空白时才修剪，不做无意义的静音切碎。转场默认落在 `lead → open` 交界处，冷开场内部不另加转场。
 - 手写贴图若按某版成片量秒数，必须带 `--expect-duration`（差超 0.15s 拒绝写入）；数据图用 `close-stats` 自动均分：
   ```bash
   .venv/bin/python tools/program_edl.py \
