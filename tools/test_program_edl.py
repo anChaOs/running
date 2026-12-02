@@ -209,6 +209,7 @@ class ClockTest(unittest.TestCase):
             ("2026-11-12-close.mp4", 259.266667),
         ]
         table = edl.empty_program("2026-11-12-8020")
+        table["xfade_s"] = 0.2
         edl.set_source_sync(
             table,
             [
@@ -232,6 +233,7 @@ class ClockTest(unittest.TestCase):
 
     def test_short_open_cannot_xfade_away_the_next_segment(self) -> None:
         table = edl.empty_program("2026-01-02-demo")
+        table["xfade_s"] = 0.2
         edl.set_source_sync(table, [{"clip": "2026-01-02-run-a.mp4", "fit": "run.fit", "offset_s": 0.0}])
         edl.upsert_keeps(
             table,
@@ -263,13 +265,16 @@ class ClockTest(unittest.TestCase):
             ],
         )
         winds = edl.wind_transitions(table)
-        self.assertEqual(len(winds), 1)
-        self.assertEqual(winds[0]["type"], "wind")
-        self.assertEqual(winds[0]["before_id"], "2026-01-02-run-b-1")
-        self.assertAlmostEqual(winds[0]["duration_s"], edl.WIND_S)
+        self.assertEqual(len(winds), 3)
+        self.assertEqual(
+            [item["before_id"] for item in winds],
+            ["2026-01-02-run-a-1", "2026-01-02-run-b-1", "2026-01-02-close-1"],
+        )
+        self.assertEqual(winds[1]["type"], "wind")
+        self.assertAlmostEqual(winds[1]["duration_s"], edl.WIND_S)
         run_b = next(seg for seg in table["program"] if seg["id"] == "2026-01-02-run-b-1")
-        self.assertAlmostEqual(winds[0]["at_program_s"], run_b["program_start_s"])
-        self.assertAlmostEqual(edl.program_duration(table), 4 + 6 + 5 + 3 - 2 * edl.XFADE_S)
+        self.assertAlmostEqual(winds[1]["at_program_s"], run_b["program_start_s"])
+        self.assertAlmostEqual(edl.program_duration(table), 4 + 6 + 5 + 3)
         self.assertEqual(edl.validate(table), [])
         actions = edl.preview_actions(table)
         run_actions = [row for row in actions if row["type"] == "run"]
@@ -365,6 +370,84 @@ class ClockTest(unittest.TestCase):
         self.assertAlmostEqual(stats[-1]["program_end_s"], end)
         self.assertEqual(edl.validate(table), [])
 
+    def test_transition_override_forces_cut_or_wind_and_clear_restores_default(self) -> None:
+        table = edl.empty_program("2026-01-02-demo")
+        self.assertEqual(table["transition_overrides"], {})
+        edl.set_source_sync(
+            table,
+            [
+                {"clip": "2026-01-02-run-a.mp4", "fit": "run.fit", "offset_s": 0.0},
+                {"clip": "2026-01-02-run-b.mp4", "fit": "run.fit", "offset_s": 8.0},
+            ],
+        )
+        edl.upsert_keeps(
+            table,
+            [
+                {"clip": "2026-01-02-run-a.mp4", "src_start_s": 0.0, "src_end_s": 3.0},
+                {"clip": "2026-01-02-run-a.mp4", "src_start_s": 4.0, "src_end_s": 6.0},
+                {"clip": "2026-01-02-run-b.mp4", "src_start_s": 0.0, "src_end_s": 5.0},
+            ],
+        )
+        same_id = "2026-01-02-run-a-2"
+        cross_id = "2026-01-02-run-b-1"
+        self.assertEqual(
+            [seg["id"] for seg in table["program"]],
+            ["2026-01-02-run-a-1", same_id, cross_id],
+        )
+        duration = edl.program_duration(table)
+        self.assertEqual([item["before_id"] for item in edl.wind_transitions(table)], [cross_id])
+
+        edl.set_transition_override(table, cross_id, "cut")
+        self.assertEqual(edl.wind_transitions(table), [])
+        self.assertEqual(table["transition_overrides"], {cross_id: "cut"})
+        self.assertAlmostEqual(edl.program_duration(table), duration)
+        self.assertFalse(table["subs_stale"])
+        self.assertEqual(edl.validate(table), [])
+
+        edl.set_transition_override(table, same_id, "wind", duration_s=0.12)
+        winds = edl.wind_transitions(table)
+        self.assertEqual([item["before_id"] for item in winds], [same_id])
+        self.assertAlmostEqual(winds[0]["duration_s"], 0.12)
+        self.assertAlmostEqual(winds[0]["at_program_s"], table["program"][1]["program_start_s"])
+        self.assertEqual(
+            table["transition_overrides"][same_id],
+            {"type": "wind", "duration_s": 0.12},
+        )
+        self.assertAlmostEqual(edl.program_duration(table), duration)
+        self.assertFalse(table["subs_stale"])
+        self.assertEqual(edl.validate(table), [])
+
+        kept = dict(table["transition_overrides"])
+        with self.assertRaises(ValueError) as missing:
+            edl.set_transition_override(table, "missing-seg", "cut")
+        self.assertIn("missing-seg", str(missing.exception))
+        first_id = table["program"][0]["id"]
+        with self.assertRaises(ValueError) as first:
+            edl.set_transition_override(table, first_id, "wind", duration_s=0.1)
+        self.assertIn(first_id, str(first.exception))
+        self.assertEqual(table["transition_overrides"], kept)
+        self.assertFalse(table["subs_stale"])
+
+        with tempfile.TemporaryDirectory() as td:
+            edl.save(td, table)
+            self.assertEqual(edl.main(["--media-dir", td, "transition", "--before", same_id, "--clear"]), 0)
+            cleared_same = edl.load_media(td)
+            self.assertEqual(cleared_same["transition_overrides"], {cross_id: "cut"})
+            self.assertEqual(edl.wind_transitions(cleared_same), [])
+            self.assertAlmostEqual(edl.program_duration(cleared_same), duration)
+            self.assertFalse(cleared_same["subs_stale"])
+            self.assertEqual(edl.validate(cleared_same), [])
+
+            self.assertEqual(edl.main(["--media-dir", td, "transition", "--before", cross_id, "--clear"]), 0)
+            restored = edl.load_media(td)
+            self.assertEqual(restored["transition_overrides"], {})
+            restored_winds = edl.wind_transitions(restored)
+            self.assertEqual([item["before_id"] for item in restored_winds], [cross_id])
+            self.assertAlmostEqual(restored_winds[0]["duration_s"], edl.WIND_S)
+            self.assertAlmostEqual(edl.program_duration(restored), duration)
+            self.assertFalse(restored["subs_stale"])
+            self.assertEqual(edl.validate(restored), [])
+
 
 class SameTableTest(unittest.TestCase):
     def test_preview_commands_stay_light_and_export_burns(self) -> None:
@@ -378,7 +461,7 @@ class SameTableTest(unittest.TestCase):
         self.assertGreaterEqual(graph.count("trim=start=0.000000:end=12.300000"), 2)
         self.assertIn("subtitles=", graph)
         self.assertIn("loudnorm", graph)
-        self.assertIn("xfade=", graph)
+        self.assertIn("dblur=", graph)
         actions = edl.preview_actions(table)
         sources = {row["clip"]: Path("/media") / row["clip"] for row in actions}
         rows = preview_episode.playlist_rows(actions, sources)
@@ -386,11 +469,11 @@ class SameTableTest(unittest.TestCase):
         self.assertTrue(document.startswith("# mpv EDL v0\n"))
         body = [line for line in document.splitlines() if line and not line.startswith("#")]
         self.assertEqual(len(body), len(actions))
-        # open 尾、close 头按 xfade 扣掉，跑步段不动。时长是长度，不是出点。
+        # 统一用 wind 转场，不再扣减 open 尾或 close 头。时长是长度，不是出点。
         expected = {
-            "2026-01-02-open.mp4": ("0.000000", "7.800000"),
+            "2026-01-02-open.mp4": ("0.000000", "8.000000"),
             "2026-01-02-run-a.mp4": ("0.000000", "12.300000"),
-            "2026-01-02-close.mp4": ("0.200000", "5.800000"),
+            "2026-01-02-close.mp4": ("0.000000", "6.000000"),
         }
         for action, line in zip(actions, body, strict=True):
             path, start, length = line.split(",")
@@ -398,7 +481,7 @@ class SameTableTest(unittest.TestCase):
             self.assertEqual((start, length), expected[action["clip"]])
         virtual = preview_episode.virtual_duration(rows)
         self.assertAlmostEqual(virtual, edl.frame_program_duration(table), places=3)
-        self.assertAlmostEqual(virtual, 7.8 + 12.3 + 5.8, places=3)
+        self.assertAlmostEqual(virtual, 8.0 + 12.3 + 6.0, places=3)
         blob = document + " " + " ".join(preview_episode.mpv_play_command(Path("/tmp/review.edl"), None))
         self.assertNotIn("libx264", blob)
         self.assertNotIn("hevc_videotoolbox", blob)
@@ -415,9 +498,9 @@ class SameTableTest(unittest.TestCase):
             self.assertFalse(hasattr(preview_episode, name), name)
         slices = [(row["clip"], row["src_start_s"], row["src_end_s"]) for row in actions]
         self.assertEqual(slices, [(row["clip"], row["src_start_s"], row["src_end_s"]) for row in edl.export_slices(table)])
-        self.assertEqual(graph.count("xfade="), 2)
-        self.assertNotIn("dblur", graph)
-        self.assertNotIn("whoosh", graph)
+        self.assertEqual(graph.count("xfade="), 0)
+        self.assertEqual(graph.count("dblur="), 2)
+        self.assertIn("amix=inputs=", graph)
 
     def test_kept_range_preview_uses_input_seek_copy(self) -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parent / "assemble"))
@@ -519,6 +602,7 @@ class SameTableTest(unittest.TestCase):
             ("2026-11-12-close.mp4", 259.266667),
         ]
         table = edl.empty_program("2026-11-12-8020")
+        table["xfade_s"] = 0.2
         edl.set_source_sync(
             table,
             [
@@ -566,7 +650,7 @@ class SameTableTest(unittest.TestCase):
         keeps.append({"clip": "2026-01-02-close.mp4", "src_start_s": 0.0, "src_end_s": 6.0})
         edl.upsert_keeps(cut, keeps)
         edl.record_hud(cut, shoe_name="Fly", shoe_km_after=100.0, weather_city="shanghai")
-        self.assertEqual(len(edl.wind_transitions(cut)), 1)
+        self.assertEqual(len(edl.wind_transitions(cut)), 3)
         cut_actions = edl.preview_actions(cut)
         cut_rows = preview_episode.playlist_rows(
             cut_actions, {row["clip"]: Path("/media") / row["clip"] for row in cut_actions}
@@ -648,7 +732,7 @@ class SameTableTest(unittest.TestCase):
             self.assertTrue(text.startswith("# mpv EDL v0\n"))
             body = [line for line in text.splitlines() if line and not line.startswith("#")]
             self.assertEqual(len(body), 3)
-            self.assertTrue(body[0].startswith("2026-01-02-open.mp4,0.000000,7.800000"))
+            self.assertTrue(body[0].startswith("2026-01-02-open.mp4,0.000000,8.000000"))
             self.assertFalse(body[0].startswith("/"))
             self.assertIn("听这一句", sidecar.read_text(encoding="utf-8"))
             self.assertIn("00:00:01,000", sidecar.read_text(encoding="utf-8"))
@@ -720,7 +804,7 @@ class SameTableTest(unittest.TestCase):
         self.assertIn("[5:v]trim=duration=3.000000", graph)
         self.assertNotIn("[6:v]trim=duration=", graph)
         self.assertIn("[1:v]fps=30:start_time=0,select=", graph)
-        self.assertNotIn("]split=3", graph)
+        self.assertNotIn("[1:v]split=", graph)
         self.assertIn("concat=n=3:v=0:a=1", graph)
         cmd = final_export.build_encode_cmd(
             final_export.InputPlan(tuple(args), 4, (), (), 0.0),
@@ -736,6 +820,7 @@ class SameTableTest(unittest.TestCase):
         import final_export
 
         table = edl.empty_program("2026-01-02-demo")
+        table["xfade_s"] = 0.2
         runs = [f"2026-01-02-run-{index:02d}.mp4" for index in range(20)]
         edl.set_source_sync(table, [{"clip": name, "fit": "run.fit", "offset_s": 0.0} for name in runs])
         rows = [{"clip": "2026-01-02-open.mp4", "src_start_s": 0.0, "src_end_s": 10.016}]
@@ -751,7 +836,7 @@ class SameTableTest(unittest.TestCase):
         self.assertIn(f"offset={offset:.6f}", graph)
         self.assertNotIn("offset=209.936", graph)
         self.assertEqual(graph.count("xfade="), 2)
-        self.assertEqual(graph.count("dblur="), 38)
+        self.assertEqual(graph.count("dblur="), 19)
 
     def test_published_close_xfade_matches_frame_offset(self) -> None:
         sys.path.insert(0, str(Path(__file__).resolve().parent / "assemble"))
@@ -767,6 +852,7 @@ class SameTableTest(unittest.TestCase):
             ("2026-11-12-close.mp4", 259.266667),
         ]
         table = edl.empty_program("2026-11-12-8020")
+        table["xfade_s"] = 0.2
         edl.set_source_sync(
             table,
             [{"clip": name, "fit": "fit.fit", "offset_s": 0.0} for name, _dur in durations if "-run-" in name],
@@ -776,8 +862,8 @@ class SameTableTest(unittest.TestCase):
         self.assertIn("xfade=transition=fade:duration=0.200000:offset=893.333333", graph)
         self.assertEqual(graph.count("xfade="), 2)
         self.assertEqual(len(edl.wind_transitions(table)), 4)
-        self.assertIn("trim=duration=0.066667", graph)
-        self.assertIn("dblur=angle=0:radius=46", graph)
+        self.assertIn("tpad=stop_mode=clone:stop=7", graph)
+        self.assertIn("dblur=angle=0:radius=135", graph)
         self.assertIn("adelay=delays=", graph)
         self.assertIn("subtitles=", graph)
         self.assertAlmostEqual(edl.frame_program_duration(table), 1152.6)
@@ -958,7 +1044,7 @@ class SameTableTest(unittest.TestCase):
             self.assertEqual(args[args.index("-ss") + 1], "1.000000")
             graph = final_export.build_program_filter(table, [], 0, None, apply_loudness=False)
             self.assertIn("[1:v]fps=30:start_time=0,select=", graph)
-            self.assertNotIn("]split=2", graph)
+            self.assertNotIn("[1:v]split=", graph)
             self.assertIn("fps=30:start_time=0", graph)
             self.assertIn("gte(t\\,1.983333)*lt(t\\,2.983333)", graph)
             self.assertIn("atrim=start=2.000000:end=3.000000", graph)
@@ -977,7 +1063,7 @@ class SameTableTest(unittest.TestCase):
             self.assertLess(abs(actual - expected), 0.05)
             green = yuv(root / "2026-01-02-run-a.mp4", 1.5)
             yellow = yuv(root / "2026-01-02-run-a.mp4", 3.5)
-            for got, want in ((yuv(out, 1.2), green), (yuv(out, 2.2), yellow)):
+            for got, want in ((yuv(out, 1.5), green), (yuv(out, 2.5), yellow)):
                 self.assertTrue(all(abs(a - b) < 12 for a, b in zip(got, want, strict=True)), (got, want))
             self.assertGreater(abs(green[2] - yellow[2]), 40)
 
@@ -1145,19 +1231,21 @@ class SameTableTest(unittest.TestCase):
                 None, root, 0, dest, test_codec="libx264",
             )
             graph = cmd[cmd.index("-filter_complex") + 1]
-            self.assertIn("trim=end_frame=2,format=yuv420p[rw0to]", graph)
-            self.assertIn("trim=end_frame=2,format=yuv420p[rw1hi]", graph)
-            self.assertNotIn("overlay=x='W*0.62*pow(min(t/0.066667,1),1.65)':y=0:shortest=1,fade=t=out:st=0.046667:d=0.020000,fps=30", graph)
+            self.assertIn("hstack=inputs=2", graph)
+            self.assertIn("dblur=angle=0:radius=135", graph)
+            self.assertIn("trim=end_frame=14[whip1]", graph)
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             final_export._require_segment_frames(dest, 360, first=True)
             self.assertEqual(final_export._count_frames(dest), 360)
-            body = y_of(dest, 90, "crop=16:90:0:0")
-            wipe_out = y_of(dest, 179, "crop=16:90:0:0")
-            blue_edge = y_of(dest, 270, "crop=16:90:1904:0")
-            wipe_in = y_of(dest, 180, "crop=16:90:1904:0")
-            self.assertGreater(body, 60)
-            self.assertLess(wipe_out, body - 15, (body, wipe_out, wipe_in, blue_edge))
-            self.assertLess(wipe_in, blue_edge - 10, (body, wipe_out, wipe_in, blue_edge))
+            # 无缝甩镜：接缝前后均不应出现纯黑边（红/蓝亮度都 > 30）
+            red_body = y_of(dest, 90, "crop=16:90:0:0")
+            seam_left = y_of(dest, 179, "crop=16:90:0:0")
+            seam_right = y_of(dest, 180, "crop=16:90:1904:0")
+            blue_body = y_of(dest, 270, "crop=16:90:1904:0")
+            self.assertGreater(red_body, 60)
+            self.assertGreater(seam_left, 25, (red_body, seam_left, seam_right, blue_body))
+            self.assertGreater(seam_right, 25, (red_body, seam_left, seam_right, blue_body))
+            self.assertLess(seam_left, red_body - 10, (red_body, seam_left, seam_right, blue_body))
 
     def test_ffmpeg_still_insert_writes_its_frames_and_silence(self) -> None:
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
