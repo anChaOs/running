@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-02-heat-hydration/
 
 - B 站：https://www.bilibili.com/video/BV1rC1zzLENW
 - YouTube：https://youtu.be/94OANk88o34
-- 抖音：
+- 抖音：https://v.douyin.com/w1RsR2EK0XI/
