@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-03-carb-menu/
 
 - Bilibili：https://www.bilibili.com/video/BV1vhk6zaEUk
 - YouTube：https://youtu.be/FYbJjyXEfaI
-- 抖音：
+- 抖音：https://v.douyin.com/NK0BVUDfhYo/
