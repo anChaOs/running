@@ -23,6 +23,7 @@ from gopro_overlay.dimensions import Dimension
 from gopro_overlay.gpmf import GPS_FIXED_VALUES
 from gopro_overlay.journey import Journey
 from gopro_overlay.layout import Overlay
+from gopro_overlay.layout_components import metric_value as metric_value_fn
 from gopro_overlay.layout_components import text as text_widget
 from gopro_overlay.rdp import rdp
 from gopro_overlay.units import units
@@ -41,6 +42,7 @@ _orig_load_font = go_font.load_font
 _orig_metric_accessor_from = lx.metric_accessor_from
 _orig_overlay_init = Overlay.__init__
 _orig_create_text = lx.Widgets.create_text
+_orig_create_metric = lx.Widgets.create_metric
 
 # ---------------------------------------------------------------------------
 # Unified HUD typeface (ONE family for CJK + Latin — no dual-font mix).
@@ -331,6 +333,8 @@ def create_text(self, element, entry, **kwargs):
 
 def metric_accessor_from(name: str):
     extra = {
+        # 禁止 FIT speed 缺失时回退到 GPS 反算的 cspeed（开表起步前 GPS 漂移会产生假配速）
+        "speed": lambda e: getattr(e, "speed", None),
         "wx_temp": lambda e: getattr(e, "wx_temp", None),
         "wx_feels": lambda e: getattr(e, "wx_feels", None),
         "wx_rh": lambda e: getattr(e, "wx_rh", None),
@@ -340,6 +344,27 @@ def metric_accessor_from(name: str):
     if name in extra:
         return extra[name]
     return _orig_metric_accessor_from(name)
+
+
+def create_metric(self, element, entry, **kwargs):
+    if lx.attrib(element, "format", d=None) == "pace_quote":
+        return text_widget(
+            cache=lx.battrib(element, "cache", d=True),
+            at=lx.at(element),
+            value=metric_value_fn(
+                entry,
+                accessor=metric_accessor_from(lx.attrib(element, "metric")),
+                converter=self.converters.converter(lx.attrib(element, "units", d=None)),
+                formatter=lx.quantity_formatter_from(element),
+                default="--′--″",
+            ),
+            font=self._font(element, "size", d=16),
+            align=lx.attrib(element, "align", d="left"),
+            fill=lx.rgbattr(element, "rgb", d=(255, 255, 255)),
+            stroke=lx.rgbattr(element, "outline", d=(0, 0, 0)),
+            stroke_width=lx.iattrib(element, "outline_width", d=2),
+        )
+    return _orig_create_metric(self, element, entry, **kwargs)
 
 
 def _fit_path_from_argv() -> Path | None:
@@ -798,6 +823,7 @@ def create_circuit_map(self, element, entry, **kwargs):
 lx.Widgets.create_bar = create_bar
 lx.Widgets.create_circuit_map = create_circuit_map
 lx.Widgets.create_text = create_text
+lx.Widgets.create_metric = create_metric
 lx.quantity_formatter_for = quantity_formatter_for
 lx.metric_accessor_from = metric_accessor_from
 go_args.gopro_dashboard_arguments = gopro_dashboard_arguments
