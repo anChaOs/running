@@ -1,6 +1,6 @@
 <layout>
     <!-- 暖墨沙面板。左列三块同宽，块内文字右对齐；地图未跑灰+三角朝向。 -->
-    <!-- 列规：x=40 · 宽 250 · 块间距 14 · 底边距 48 · 内边距 20 · 右缘内容 x=230 · 圆角 22。 -->
+    <!-- 列规：x=40 · 宽 250 · 块间距 14 · 底边距 114（比单块鞋栏略高，避开 B 站底部看点条与在线人数水印） · 内边距 20 · 右缘内容 x=230 · 圆角 22。 -->
 
     <translate x="40" y="40">
         <component type="circuit-map" size="360" loc-size="14" fill="232,201,164,255" outline="42,26,16,200" fill_width="10" outline_width="4"/>
@@ -20,17 +20,17 @@
         </translate>
     </frame>
 
-    <!-- P0 配速：列宽 250，右边距 20（锚点 x=230） -->
-    <frame x="40" y="588" width="250" height="158" bg="77,49,30,255" cr="22" opacity="0.87" name="performance_primary_panel">
-        <component type="metric" x="230" y="18" metric="speed" units="pace_km" format="pace_quote" size="52" align="right" rgb="255,255,255" outline_width="0"/>
-        <component type="metric" x="187" y="84" metric="hr" dp="0" size="26" align="right" rgb="255,255,255" outline_width="0"/>
-        <component type="text" x="193" y="90" size="16" rgb="255,255,255" outline_width="0">bpm</component>
-        <component type="metric" x="187" y="118" metric="cadence" units="spm" dp="0" size="26" align="right" rgb="255,255,255" outline_width="0"/>
-        <component type="text" x="193" y="124" size="16" rgb="255,255,255" outline_width="0">spm</component>
+    <!-- P0 配速：列宽 250，右边距 20（锚点 x=230）；内部三行上移 8px 补偿大字号顶部字形留白，使上下视觉边距对称 -->
+    <frame x="40" y="522" width="250" height="158" bg="77,49,30,255" cr="22" opacity="0.87" name="performance_primary_panel">
+        <component type="metric" x="230" y="10" metric="speed" units="pace_km" format="pace_quote" size="52" align="right" rgb="255,255,255" outline_width="0"/>
+        <component type="metric" x="187" y="76" metric="hr" dp="0" size="26" align="right" rgb="255,255,255" outline_width="0"/>
+        <component type="text" x="193" y="82" size="16" rgb="255,255,255" outline_width="0">bpm</component>
+        <component type="metric" x="187" y="110" metric="cadence" units="spm" dp="0" size="26" align="right" rgb="255,255,255" outline_width="0"/>
+        <component type="text" x="193" y="116" size="16" rgb="255,255,255" outline_width="0">spm</component>
     </frame>
 
     <!-- P1 时长+天气 -->
-    <frame x="40" y="760" width="250" height="202" bg="77,49,30,255" cr="22" opacity="0.87" name="context_secondary_panel">
+    <frame x="40" y="694" width="250" height="202" bg="77,49,30,255" cr="22" opacity="0.87" name="context_secondary_panel">
         <component type="metric" x="230" y="16" metric="elapsed" format="hms" size="44" align="right" rgb="255,255,255" outline_width="0"/>
         <component type="datetime" x="230" y="70" format="%Y/%m/%d · %H:%M:%S" size="15" align="right" rgb="255,255,255,170" outline_width="0"/>
         <translate name="weather_group" x="0" y="0">
@@ -46,7 +46,7 @@
     </frame>
 
     <!-- P2 鞋 -->
-    <frame x="40" y="976" width="250" height="56" bg="77,49,30,255" cr="22" opacity="0.82" name="shoe_chip_panel">
+    <frame x="40" y="910" width="250" height="56" bg="77,49,30,255" cr="22" opacity="0.82" name="shoe_chip_panel">
         <translate name="shoe_mileage_group" x="0" y="0">
             <component type="text" name="shoe_name_text" x="98" y="16" size="15" align="right" rgb="255,255,255,200" outline_width="0">shoe name</component>
             <component type="metric" x="111" y="10" name="shoe_mileage_metric" metric="shoe_odo" units="km" dp="2" size="22" align="left" rgb="255,255,255,220" outline_width="0"/>
