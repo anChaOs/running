@@ -85,6 +85,33 @@ class ComposeCoverTest(unittest.TestCase):
                 cc.load_person(selfie, cache_dir=cache)
                 self.assertEqual(calls, 3)
 
+    def test_incidental_digit_is_not_the_cover_hook(self) -> None:
+        self.assertNotEqual(cc.FOCAL_RGB, cc.LEGACY_FOCAL)
+        self.assertGreater(cc.FOCAL_RGB[2], 200)
+        paper = cc.resolve_focal_color((255, 255, 255))
+        self.assertEqual(paper[:3], cc.FOCAL_RGB)
+        self.assertFalse(cc._hook_line("跑了3年"))
+        self.assertFalse(cc._hook_line("第3次"))
+        self.assertTrue(cc._hook_line("80/20"))
+        self.assertTrue(cc._hook_line("10km"))
+        self.assertTrue(cc._hook_line("3:30"))
+        self.assertTrue(cc._hook_line("Go Ultra"))
+        self.assertEqual(cc.focal_index(["为什么", "第3次", "还是慢"]), 2)
+
+    def test_zero_stroke_has_no_white_sticker(self) -> None:
+        person = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+        for y in range(10, 30):
+            for x in range(10, 30):
+                person.putpixel((x, y), (10, 20, 30, 255))
+        out = cc.finish_person(person, 0)
+        white = 0
+        for y in range(out.height):
+            for x in range(out.width):
+                r, g, b, a = out.getpixel((x, y))
+                if a > 200 and r > 240 and g > 240 and b > 240:
+                    white += 1
+        self.assertEqual(white, 0)
+
     def test_multiline_styles_differ_in_size_and_color(self) -> None:
         gold = cc.resolve_focal_color((255, 255, 255))
         self.assertEqual(gold[:3], cc.FOCAL_RGB)

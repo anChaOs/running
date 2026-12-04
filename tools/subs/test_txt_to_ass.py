@@ -94,6 +94,13 @@ def test_media_sidecar_does_not_sit_beside_the_burned_final():
         assert names == ["subtitles.srt"]
 
 
+def test_long_cjk_line_overflows_at_default_size():
+    """字号 80、字距 3、左右边距 80。21 个汉字还在画面里，22 个顶出去。"""
+    assert not ta.line_overflows("一" * 21)
+    assert ta.line_overflows("一" * 22)
+    assert not ta.line_overflows("pace 4:30")
+
+
 def test_header_starts_with_script_info():
     text = ta.render_ass([("0:00:00.00", "0:00:01.00", "hi")])
     assert text.startswith("[Script Info]\n"), text[:40]

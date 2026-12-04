@@ -8,6 +8,7 @@ HUD preview 出完后再剪 hud-renders/*-hud-preview.mp4。
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -444,6 +445,7 @@ def plan_clip(
         "speech_count": len(speech),
         "keep_lead_silence": keep_lead_silence,
         "protect": protect,
+        "speech": speech,
     }
 
 
@@ -499,6 +501,140 @@ def find_talk_clips(media_dir: Path, targets: set[str]) -> list[Path]:
 
 def raw_path(clip: Path) -> Path:
     return clip.with_name(clip.stem + "-raw" + clip.suffix)
+
+
+CUTS_TXT = "pause-cuts.txt"
+CUTS_JSON = "pause-cuts.json"
+
+
+def cuts_txt_path(media_dir: Path) -> Path:
+    return media_dir / "logs" / CUTS_TXT
+
+
+def cuts_json_path(media_dir: Path) -> Path:
+    return media_dir / "logs" / CUTS_JSON
+
+
+def gap_key(clip: str, start: float, end: float) -> tuple[str, float, float]:
+    return (clip, round(float(start), 2), round(float(end), 2))
+
+
+def render_cut_list(rows: list[tuple[str, float, float, str]]) -> str:
+    """人可以改的句间刀清单。只把 cut 改成 keep，不在这里新造刀。"""
+    lines = [
+        "# 句间刀。第一版由脚本写出。要留下某段停顿，把行末的 cut 改成 keep。",
+        "# 冻结时间表之前改，再跑：",
+        "#   .venv/bin/python tools/ingest/trim_talk_pauses.py --media-dir <媒体目录> --apply-cuts",
+        "# 不改就当没这张表，继续往下走。这不是清单上的等待点。",
+        "# 删行仍按 cut。只认 cut 和 keep。",
+        "# clip	start	end	seconds	decision",
+    ]
+    if not rows:
+        lines.append("# 没有明显长于均值的句间停顿。")
+    for clip, start, end, decision in rows:
+        lines.append(f"{clip}\t{start:.2f}\t{end:.2f}\t{end - start:.2f}\t{decision}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_cut_list(text: str) -> dict[tuple[str, float, float], str]:
+    out: dict[tuple[str, float, float], str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t") if "\t" in line else line.split()
+        if len(parts) < 5:
+            raise SystemExit(f"句间刀清单有一行对不上：{raw}")
+        clip, start_s, end_s, _seconds, decision = parts[:5]
+        decision = decision.strip().lower()
+        if decision not in {"cut", "keep"}:
+            raise SystemExit(f"句间刀只能标 cut 或 keep：{raw}")
+        out[gap_key(clip, float(start_s), float(end_s))] = decision
+    return out
+
+
+def windows_from_saved(clip: dict, decisions: dict[tuple[str, float, float], str]) -> list[tuple[float, float]]:
+    """按清单把离群停顿留全或压短。不重新检测人声。"""
+    speech = [(float(a), float(b)) for a, b in clip["speech"]]
+    outliers: list[tuple[float, float]] = []
+    for start, end in clip["outliers"]:
+        if decisions.get(gap_key(clip["clip"], start, end), "cut") != "keep":
+            outliers.append((float(start), float(end)))
+    return keep_windows(
+        speech,
+        float(clip["duration"]),
+        float(clip["keep_gap"]),
+        outliers,
+        keep_lead_silence=bool(clip["keep_lead_silence"]),
+    )
+
+
+def save_cut_list(media_dir: Path, plans: list[dict]) -> Path:
+    logs = media_dir / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    payload_clips = []
+    rows: list[tuple[str, float, float, str]] = []
+    for plan in plans:
+        clip: Path = plan["path"]
+        rel = media_layout.rel_media_path(clip, media_dir)
+        payload_clips.append(
+            {
+                "clip": rel,
+                "duration": plan["duration"],
+                "speech": [[round(a, 3), round(b, 3)] for a, b in plan["speech"]],
+                "keep_lead_silence": bool(plan["keep_lead_silence"]),
+                "mean": plan["mean"],
+                "keep_gap": plan["keep_gap"],
+                "outliers": [[round(a, 3), round(b, 3)] for a, b in plan["outliers"]],
+            }
+        )
+        for start, end in plan["outliers"]:
+            rows.append((rel, float(start), float(end), "cut"))
+    cuts_json_path(media_dir).write_text(
+        json.dumps({"version": 1, "clips": payload_clips}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    path = cuts_txt_path(media_dir)
+    path.write_text(render_cut_list(rows), encoding="utf-8")
+    print(f"句间刀清单：{len(rows)} 处可改（{path.name}）。冻结前把 cut 改成 keep 再 --apply-cuts；不改就继续。")
+    return path
+
+
+def apply_saved_cuts(media_dir: Path) -> int:
+    txt = cuts_txt_path(media_dir)
+    js = cuts_json_path(media_dir)
+    if not txt.is_file() or not js.is_file():
+        raise SystemExit("没有 logs/pause-cuts.txt 或 pause-cuts.json。先跑 --record。")
+    decisions = parse_cut_list(txt.read_text(encoding="utf-8"))
+    payload = json.loads(js.read_text(encoding="utf-8"))
+    known = {
+        gap_key(clip["clip"], start, end)
+        for clip in payload["clips"]
+        for start, end in clip["outliers"]
+    }
+    unknown = [key for key in decisions if key not in known]
+    if unknown:
+        shown = ", ".join(f"{clip} {start:.2f}-{end:.2f}" for clip, start, end in unknown)
+        raise SystemExit(f"这些行对不上清单里的刀：{shown}")
+    table = edl.load_or_init(media_dir, media_dir.name)
+    if table.get("frozen"):
+        raise SystemExit(
+            "时间表已冻结。句间刀要在冻结前改完。"
+            "冻结后再改会打回字幕、透明层和响度。"
+        )
+    plans = []
+    rows: list[tuple[str, float, float, str]] = []
+    for clip in payload["clips"]:
+        source = media_dir / clip["clip"]
+        plans.append({"source": source, "path": source, "windows": windows_from_saved(clip, decisions)})
+        for start, end in clip["outliers"]:
+            decision = decisions.get(gap_key(clip["clip"], start, end), "cut")
+            rows.append((clip["clip"], float(start), float(end), decision))
+    record_keeps(media_dir, plans)
+    txt.write_text(render_cut_list(rows), encoding="utf-8")
+    kept = sum(1 for decision in decisions.values() if decision == "keep")
+    print(f"applied pause cuts, keep={kept}")
+    return 0
 
 
 def record_keeps(media_dir: Path, plans: list[dict]) -> None:
@@ -587,6 +723,11 @@ def main() -> int:
         help="Write keep ranges into logs/program.json and do not encode",
     )
     parser.add_argument(
+        "--apply-cuts",
+        action="store_true",
+        help="Re-record keeps from logs/pause-cuts.txt. Does not re-detect speech or encode",
+    )
+    parser.add_argument(
         "--speech-detect",
         choices=("vad", "band"),
         default="vad",
@@ -622,6 +763,10 @@ def main() -> int:
     )
     args = parser.parse_args()
     media_dir = Path(args.media_dir).expanduser().resolve()
+    if args.apply_cuts:
+        if args.record or args.apply:
+            raise SystemExit("--apply-cuts 不重新检测、也不编码")
+        return apply_saved_cuts(media_dir)
     targets = {part.strip() for part in args.targets.split(",") if part.strip()}
     clips = find_talk_clips(media_dir, targets)
     if not clips:
@@ -676,6 +821,7 @@ def main() -> int:
                     "Move the raw aside, or record from the file source sync already names."
                 )
             apply_clip(plan, dry_run=True)
+        save_cut_list(media_dir, plans)
         record_keeps(media_dir, plans)
         return 0
     for plan in plans:

@@ -12,7 +12,7 @@
 
 默认 dry-run。确认角色后加 `--apply`。`VID_` 文件若 mtime 和「开始 + 时长」差超过 5 分钟，会把 mtime 改成结束时间，供 HUD `file-modified` 对齐。
 
-`--apply` 后会锁原片↔FIT（写入 `logs/program.json` 的 `source_sync`），并自动对 `open`/`close`/`run` 做句间停顿检测（默认 Silero VAD），**只把保留区间写入 `logs/program.json`（`--record`），不重编码原片**。不需要句间刀时加 `--skip-pause-trim`。
+`--apply` 后会锁原片↔FIT（写入 `logs/program.json` 的 `source_sync`），并自动对 `open`/`close`/`run` 做句间停顿检测（默认 Silero VAD），**只把保留区间写入 `logs/program.json`（`--record`），不重编码原片**，并写 `logs/pause-cuts.txt`。冻结前把 `cut` 改成 `keep` 再 `--apply-cuts`。不需要句间刀时加 `--skip-pause-trim`。
 
 已收过素材需单独补跑句间刀（默认 dry-run，确认后加 `--record`）：
 

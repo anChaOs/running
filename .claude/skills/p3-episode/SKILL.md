@@ -14,6 +14,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 - 不要覆盖已有原片、HUD、预览或最终成片，除非用户明确要重做
 - 不要在成片流程里自行搬盘或删原片（归档走 `/p3-archive`，清临时走 `/p3-publish`）
 - 不要在最终导出前单独烧字或对成片补跑响度；历史旁路 `assemble_episode.py --ass`、`burn_ass.py`、`loudness_only.py` 不属于新流程
+- 不要把句间刀口味或封面挑选写进 `logs/todo.md` 的等待点。三道人工等待点仍只有字幕校对、「可以发了」和清临时
 
 ## 全局协议（所有成片 skill 共用）
 
@@ -68,14 +69,15 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 `logs/program.json` 管两套时钟：`source_sync`（原片对 FIT 偏移，HUD 永远按原片取样）和 `program`（成片时间线）。预览与 `final_export.py` 共用同一张表（schema 见 `tools/program_edl.py`）。
 
 - **默认**：换原片，或冷开场进正片（`lead → open`、`open → run-*`、`run-a → run-b`、`run-* → close`），接缝走 `wind`。默认 `0.23s`（30fps 下单侧 7 帧 / 总 14 帧零黑边无缝甩镜，峰值对齐 `whoosh.wav`），不缩短总时长，预览清单仍是硬切。同原片句间刀和插入段默认硬切。叠化 `xfade` 只在旧表或显式指定时生效。
-- **自由度**：审片或排表时，按这条接缝的语义连贯度和情绪节奏决定要不要改默认。情绪沉、上下句咬得很紧，改成硬切；节奏紧，把甩镜压到 `0.10–0.13s`。
+- **自由度**：审片或排表时，按这条接缝的语义连贯度和情绪节奏决定要不要改默认。冷开场把钩子说完、正片换了一件事，用默认 `0.23s` 甩镜。同一句被冷开场和正片接上，或这一下要沉，改成硬切。上下句已经很密，把甩镜压到 `0.10–0.13s`。不要另造一个新的默认时长。
   ```bash
   .venv/bin/python tools/program_edl.py \
     --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
     transition --before <seg_id> --type cut|wind [--duration <秒>]
   ```
   `--clear` 删掉这一条覆盖，接缝回到默认。`wind` 和 `cut` 都不改成片时长，也不把字幕标成过期。
-- **冷开场**：优先取完整原句，保留自然呼吸。只在明显口误或超长空白时才修剪，不做无意义的静音切碎。转场默认落在 `lead → open` 交界处，冷开场内部不另加转场。
+- **冷开场**：优先取完整原句，保留自然呼吸。在完整原句里，优先留钩子那句（反常数字、当场矛盾、一句判断），不留寒暄和「开始跑了」。只在明显口误或超长空白时才修剪，不做无意义的静音切碎。转场默认落在 `lead → open` 交界处，冷开场内部不另加转场。
+- **句间刀**：脚本写出第一版，并落到 `logs/pause-cuts.txt`。要留下某段停顿，冻结前把对应行的 `cut` 改成 `keep`，再跑 `trim_talk_pauses.py --apply-cuts`（不重新检测、不编码）。不改就继续。时间表一旦冻结，这条命令会停，避免推倒已经画好的透明层。
 - 手写贴图若按某版成片量秒数，必须带 `--expect-duration`（差超 0.15s 拒绝写入）；数据图用 `close-stats` 自动均分：
   ```bash
   .venv/bin/python tools/program_edl.py \
