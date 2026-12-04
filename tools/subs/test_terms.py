@@ -113,6 +113,37 @@ def test_talk_lexicon_is_terms_not_sentences():
     assert all(len(term) <= 16 for term in terms)
 
 
+def test_talk_lexicon_skips_segment_labels_and_negative_instructions():
+    """拍摄分段名和「不要说」不进词表。句子来自 taper / energy-gel 的口播稿，不改那些文件。"""
+    taper = """
+提纲按内容排：open、为什么要减；收在 close。分段已按素材定为 open / run-a / run-b / close。
+## open（开跑前）
+## run-a（减量怎么跑）
+## close（停表后）
+- 不要把「减量两周」说成「停训两周」
+- 不要说成「你应该每周跑多少公里」
+配速 4'30，鞋是「飞电」。
+"""
+    gel = """
+> **拍摄提示**：`open` 独立在开跑前拍完再开表；`run-1` 报打算带哪些胶；`close` 停表收尾。
+## open（开跑前独立拍摄）
+## run-1（前段）
+## close（停表后：总结）
+这次计划带 SiS 黑胶，配速 4'30。
+"""
+    terms = sc.talk_lexicon(taper + "\n" + gel)
+    folded = {term.casefold() for term in terms}
+    assert "open" not in folded
+    assert "run" not in folded
+    assert "close" not in folded
+    assert "减量两周" not in terms
+    assert "停训两周" not in terms
+    assert "你应该每周跑多少公里" not in terms
+    assert "飞电" in terms
+    assert "4'30" in terms
+    assert "SiS" in terms
+
+
 def test_resolve_prompt_merges_talk_lexicon_without_replacing_terms():
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)

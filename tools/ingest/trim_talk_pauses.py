@@ -526,6 +526,7 @@ def render_cut_list(rows: list[tuple[str, float, float, str]]) -> str:
         "# 冻结时间表之前改，再跑：",
         "#   .venv/bin/python tools/ingest/trim_talk_pauses.py --media-dir <媒体目录> --apply-cuts",
         "# 不改就当没这张表，继续往下走。这不是清单上的等待点。",
+        "# 再跑 --record 会保留同一原片、同一时间、已经写成 keep 的行。对不上的回到 cut。",
         "# 删行仍按 cut。只认 cut 和 keep。",
         "# clip	start	end	seconds	decision",
     ]
@@ -569,9 +570,22 @@ def windows_from_saved(clip: dict, decisions: dict[tuple[str, float, float], str
     )
 
 
+def prior_keep_keys(media_dir: Path) -> set[tuple[str, float, float]]:
+    """再跑 --record 时，保留清单里已经写成 keep、且原片时间没变的刀。"""
+    path = cuts_txt_path(media_dir)
+    if not path.is_file():
+        return set()
+    try:
+        decisions = parse_cut_list(path.read_text(encoding="utf-8"))
+    except SystemExit:
+        return set()
+    return {key for key, decision in decisions.items() if decision == "keep"}
+
+
 def save_cut_list(media_dir: Path, plans: list[dict]) -> Path:
     logs = media_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
+    prior = prior_keep_keys(media_dir)
     payload_clips = []
     rows: list[tuple[str, float, float, str]] = []
     for plan in plans:
@@ -589,7 +603,8 @@ def save_cut_list(media_dir: Path, plans: list[dict]) -> Path:
             }
         )
         for start, end in plan["outliers"]:
-            rows.append((rel, float(start), float(end), "cut"))
+            decision = "keep" if gap_key(rel, float(start), float(end)) in prior else "cut"
+            rows.append((rel, float(start), float(end), decision))
     cuts_json_path(media_dir).write_text(
         json.dumps({"version": 1, "clips": payload_clips}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -618,10 +633,7 @@ def apply_saved_cuts(media_dir: Path) -> int:
         raise SystemExit(f"这些行对不上清单里的刀：{shown}")
     table = edl.load_or_init(media_dir, media_dir.name)
     if table.get("frozen"):
-        raise SystemExit(
-            "时间表已冻结。句间刀要在冻结前改完。"
-            "冻结后再改会打回字幕、透明层和响度。"
-        )
+        raise SystemExit("时间表已冻结。句间刀要在冻结前改完。冻结后再跑这条命令会停。")
     plans = []
     rows: list[tuple[str, float, float, str]] = []
     for clip in payload["clips"]:
@@ -634,7 +646,77 @@ def apply_saved_cuts(media_dir: Path) -> int:
     txt.write_text(render_cut_list(rows), encoding="utf-8")
     kept = sum(1 for decision in decisions.values() if decision == "keep")
     print(f"applied pause cuts, keep={kept}")
+    refresh_preview_audio(media_dir)
     return 0
+
+
+def _keep_signature(table: dict) -> tuple:
+    return tuple(
+        (
+            str(row.get("clip")),
+            round(float(row["src_start_s"]), 3),
+            round(float(row["src_end_s"]), 3),
+        )
+        for row in table.get("keeps") or []
+    )
+
+
+def subtitle_draft_exists(media_dir: Path) -> bool:
+    """字幕初稿还没出现时，改句间刀不能把时间表标成字幕过期。
+
+    初稿指 todo 里 subs 已经离开 pending，或本期 episodes 目录里已有字幕正文。
+    """
+    todo_file = Path(media_dir) / "logs" / "todo.md"
+    if todo_file.is_file():
+        state = str(todo_list.load(media_dir).get("subs") or "pending")
+        if state != "pending":
+            return True
+    episode = Path(media_dir).name
+    subs = Path(__file__).resolve().parents[2] / "episodes" / episode / "subtitles.txt"
+    if not subs.is_file():
+        return False
+    for line in subs.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return True
+    return False
+
+
+def refresh_preview_audio(media_dir: Path) -> None:
+    """审片清单已经写过时，按新的 program.json 重写清单并重抽 wav。还没有清单就不动。"""
+    try:
+        table = edl.load_media(media_dir)
+    except (FileNotFoundError, ValueError):
+        return
+    episode = str(table.get("episode") or media_dir.name)
+    if not any(
+        path.suffix.lower() == ".edl"
+        for path in media_layout.existing_preview_files(media_dir, episode)
+    ):
+        return
+    assemble = Path(__file__).resolve().parents[1] / "assemble"
+    subs = Path(__file__).resolve().parents[1] / "subs"
+    for entry in (str(assemble), str(subs)):
+        if entry not in sys.path:
+            sys.path.insert(0, entry)
+    import preview_episode
+    import subs_core
+
+    rc = preview_episode.main(["--media-dir", str(media_dir)])
+    if rc not in (0, None):
+        raise SystemExit(f"句间刀已写入，但审片清单没有重写（exit {rc}）")
+    for path in media_layout.existing_preview_files(media_dir, episode):
+        if path.suffix.lower() == ".edl":
+            subs_core.ensure_wav(path)
+
+
+def commit_recorded_plans(media_dir: Path, plans: list[dict]) -> int:
+    """--record：先保住已有的 keep，再按清单把保留区间写进时间表。不编码。"""
+    table = edl.load_or_init(media_dir, media_dir.name)
+    if table.get("frozen"):
+        raise SystemExit("时间表已冻结。句间刀要在冻结前改完。冻结后再跑这条命令会停。")
+    save_cut_list(media_dir, plans)
+    return apply_saved_cuts(media_dir)
 
 
 def record_keeps(media_dir: Path, plans: list[dict]) -> None:
@@ -649,7 +731,13 @@ def record_keeps(media_dir: Path, plans: list[dict]) -> None:
     if not rows:
         print("no keep windows to record")
         return
+    before = _keep_signature(table)
     table = edl.upsert_keeps(table, rows)
+    changed = _keep_signature(table) != before
+    # 还没有字幕初稿，或这次刀其实没变：不能留下 subs_stale。
+    # 否则冻结失败，字幕校对期间的透明层和响度起不来。
+    if table.get("subs_stale") and (not changed or not subtitle_draft_exists(media_dir)):
+        table["subs_stale"] = False
     path = edl.save(media_dir, table)
     print(f"recorded {len(rows)} keep range(s) -> {path}")
     if table.get("subs_stale"):
@@ -821,9 +909,7 @@ def main() -> int:
                     "Move the raw aside, or record from the file source sync already names."
                 )
             apply_clip(plan, dry_run=True)
-        save_cut_list(media_dir, plans)
-        record_keeps(media_dir, plans)
-        return 0
+        return commit_recorded_plans(media_dir, plans)
     for plan in plans:
         apply_clip(plan, dry_run=dry_run)
     return 0

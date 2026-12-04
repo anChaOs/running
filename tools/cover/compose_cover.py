@@ -107,10 +107,16 @@ def parse_title_color(text: str) -> tuple[int, int, int, int]:
     return resolve_focal_color(rgb)
 
 
+_NUMBER_HOOK = re.compile(
+    r"^(?:\d[\d./:%.'’′]*|\d[\d.]*(?:km|公里|千米|%|％))$",
+    re.IGNORECASE,
+)
+
+
 def _hook_line(line: str) -> bool:
     """短数字钩子（80/20、10km、3:30）或拉丁钩子（Go Ultra）单独当焦点。
 
-    句子里夹一个数字不算，避免「第3次」抢走真正的那一行。
+    整行几乎就是数字、配速、比例或公里。句子里夹数字不算，「第3次」「第12次」也不算。
     """
     compact = re.sub(r"\s+", "", line)
     if not compact:
@@ -118,13 +124,7 @@ def _hook_line(line: str) -> bool:
     latin = sum(1 for ch in compact if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
     if latin >= 2 and latin / len(compact) >= 0.5:
         return True
-    digits = sum(1 for ch in compact if ch.isdigit())
-    if digits == 0:
-        return False
-    if digits >= 2 and len(compact) <= 12:
-        return True
-    hookish = sum(1 for ch in compact if ch.isdigit() or ch in "/:%.'’′")
-    return digits >= 1 and len(compact) <= 8 and hookish / len(compact) >= 0.6
+    return _NUMBER_HOOK.fullmatch(compact) is not None
 
 
 def focal_index(lines: list[str]) -> int:

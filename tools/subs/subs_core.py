@@ -184,6 +184,16 @@ _LEXICON_STOP = {
     "the", "and", "for", "with", "this", "that", "you", "your", "from",
     "are", "was", "not", "but", "have", "has", "http", "https", "www", "com",
 }
+# 拍摄分段名，不是念出来的词。run-a / run-1 会被拉丁扫描拆成 run。
+_SEGMENT_LABEL = re.compile(
+    r"^(?:open|close|run|broll|lead|hud)(?:[-_][a-z0-9]+)?$",
+    re.IGNORECASE,
+)
+# 「不要把 A 说成 B」「不要说成 X」整行都是拍摄提示，引号里的词不能进提示。
+_NEG_INSTRUCTION = re.compile(
+    r"不要(?:把|说|讲)|别说|别讲|don't\s+say|do\s+not\s+say",
+    re.IGNORECASE,
+)
 
 
 def talk_lexicon(text: str) -> list[str]:
@@ -191,13 +201,14 @@ def talk_lexicon(text: str) -> list[str]:
 
     只留英文名、型号、配速、完赛时间、公里/心率/百分比、引号里的短名。
     整句中文不进来，避免 whisper 把没说出口的稿子写进字幕。
+    拍摄分段名（open / run / close）和「不要说」那一行也不进来。
     """
     found: list[str] = []
     seen: set[str] = set()
 
     def add(raw: str) -> None:
         term = re.sub(r"\s+", "", raw.strip()).strip(".,;:，。")
-        if not term or term.casefold() in _LEXICON_STOP:
+        if not term or term.casefold() in _LEXICON_STOP or _SEGMENT_LABEL.fullmatch(term):
             return
         key = term.casefold()
         if key in seen:
@@ -205,6 +216,7 @@ def talk_lexicon(text: str) -> list[str]:
         seen.add(key)
         found.append(term)
 
+    text = "\n".join(line for line in text.splitlines() if not _NEG_INSTRUCTION.search(line))
     for match in _QUOTE.finditer(text):
         inner = match.group(1).strip()
         if re.search(r"[。！？!?，,、；;：:]", inner):
