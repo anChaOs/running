@@ -682,6 +682,26 @@ def subtitle_draft_exists(media_dir: Path) -> bool:
     return False
 
 
+def _sync_subs_todo(media_dir: Path, *, stale: bool) -> None:
+    """清单上的 subs 和 program.json 的 subs_stale 保持一致。"""
+    current = str(todo_list.load(media_dir).get("subs") or "pending")
+    if stale:
+        if current == "stale":
+            return
+        try:
+            todo_list.mark(media_dir, "subs", "stale")
+        except ValueError as exc:
+            print(f"todo subs not marked stale: {exc}")
+        return
+    if current != "stale":
+        return
+    restore = "pending" if not subtitle_draft_exists(media_dir) else "waiting-review"
+    try:
+        todo_list.mark(media_dir, "subs", restore)
+    except ValueError as exc:
+        print(f"todo subs left stale: {exc}")
+
+
 def refresh_preview_audio(media_dir: Path) -> None:
     """审片清单已经写过时，按新的 program.json 重写清单并重抽 wav。还没有清单就不动。"""
     try:
@@ -702,12 +722,23 @@ def refresh_preview_audio(media_dir: Path) -> None:
     import preview_episode
     import subs_core
 
-    rc = preview_episode.main(["--media-dir", str(media_dir)])
+    # 不走 preview 命令的完整检查：贴图签名对不上新刀时，那条命令会在
+    # program.json 已经写完之后退出，清单和 wav 还停在旧刀上。
+    args = argparse.Namespace(out=None, dry_run=False, subtitles=None, play=False)
+    rc = preview_episode._preview_from_program(args, media_dir, check_overlays=False)
     if rc not in (0, None):
         raise SystemExit(f"句间刀已写入，但审片清单没有重写（exit {rc}）")
     for path in media_layout.existing_preview_files(media_dir, episode):
         if path.suffix.lower() == ".edl":
             subs_core.ensure_wav(path)
+    current = edl.layout_signature(table)
+    stale = [
+        str(ov.get("asset"))
+        for ov in table.get("overlays") or []
+        if not edl.signatures_match(ov.get("authored_signature"), current)
+    ]
+    if stale:
+        print("贴图已对不上新刀点，导出前要重贴：" + ", ".join(stale))
 
 
 def commit_recorded_plans(media_dir: Path, plans: list[dict]) -> int:
@@ -731,20 +762,22 @@ def record_keeps(media_dir: Path, plans: list[dict]) -> None:
     if not rows:
         print("no keep windows to record")
         return
+    was_stale = bool(table.get("subs_stale"))
     before = _keep_signature(table)
     table = edl.upsert_keeps(table, rows)
     changed = _keep_signature(table) != before
-    # 还没有字幕初稿，或这次刀其实没变：不能留下 subs_stale。
-    # 否则冻结失败，字幕校对期间的透明层和响度起不来。
-    if table.get("subs_stale") and (not changed or not subtitle_draft_exists(media_dir)):
+    draft = subtitle_draft_exists(media_dir)
+    # upsert 只要已有成片就会把 subs_stale 打上。
+    # 没有初稿：清掉，冻结和并行准备不被挡住。
+    # 有初稿：只清掉这次写入刚刚打上、而且刀没变的标记。
+    # 进来之前已经过期的，空跑也必须留着，否则 freeze 会放行旧字幕。
+    if not draft:
+        table["subs_stale"] = False
+    elif table.get("subs_stale") and not changed and not was_stale:
         table["subs_stale"] = False
     path = edl.save(media_dir, table)
     print(f"recorded {len(rows)} keep range(s) -> {path}")
-    if table.get("subs_stale"):
-        try:
-            todo_list.mark(media_dir, "subs", "stale")
-        except ValueError as exc:
-            print(f"todo subs not marked stale: {exc}")
+    _sync_subs_todo(media_dir, stale=bool(table.get("subs_stale")))
     todo_list.clear_prep(media_dir)
     try:
         todo_list.mark(media_dir, "edl", "done")
