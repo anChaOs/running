@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""字幕对时 / 质检共用：读写 subtitles.txt / SRT、faster-whisper 词级时间、Silero VAD、按字对齐。
+"""字幕对时 / 质检共用：读写 subtitles.txt / SRT、词级时间、Silero VAD、按字对齐。
 
-只读音频和字幕文字，不改字。模型只从 ModelScope 拉，不连 huggingface.co。
+只读音频和字幕文字，不改字。默认识别引擎是 faster-whisper large-v3-turbo，
+只从 ModelScope 拉这一份，不连 huggingface.co。换引擎时词级缓存按引擎和模型文件失效。
+talk.md 只能贡献词表，不能改字幕正文，也不能用来估时间。
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -16,6 +19,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 
+ENGINE_ID = "faster-whisper"
 MODELSCOPE_REPO = "pengzhendong/faster-whisper-large-v3-turbo"
 MODELSCOPE_URL = "https://www.modelscope.cn/models/{repo}/resolve/master/{name}"
 MODEL_FILES = [
@@ -168,19 +172,128 @@ def episode_terms(near: Path) -> str | None:
     return "、".join(terms) or None
 
 
+_LATIN_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9.+]*")
+_MIXED_TOKEN = re.compile(r"\d+[A-Za-z][A-Za-z0-9]*")
+_RACE_TIME = re.compile(r"\d{1,2}:\d{2}:\d{2}")
+_PACE = re.compile(r"\d{1,2}[:'’′]\d{2}")
+_PACE_CN = re.compile(r"\d{1,2}分\d{2}")
+_RATIO = re.compile(r"\d+\s*/\s*\d+")
+_NUM_UNIT = re.compile(r"\d+(?:\.\d+)?\s*(?:公里|千米|km|bpm|％|%)", re.I)
+_QUOTE = re.compile(r"[「『“\"]([^」』”\"\n]{1,12})[」』”\"]")
+_LEXICON_STOP = {
+    "the", "and", "for", "with", "this", "that", "you", "your", "from",
+    "are", "was", "not", "but", "have", "has", "http", "https", "www", "com",
+}
+# 拍摄分段名，不是念出来的词。run-a / run-1 会被拉丁扫描拆成 run。
+_SEGMENT_LABEL = re.compile(
+    r"^(?:open|close|run|broll|lead|hud)(?:[-_][a-z0-9]+)?$",
+    re.IGNORECASE,
+)
+# 「不要把 A 说成 B」「不要说成 X」整行都是拍摄提示，引号里的词不能进提示。
+_NEG_INSTRUCTION = re.compile(
+    r"不要(?:把|说|讲)|别说|别讲|don't\s+say|do\s+not\s+say",
+    re.IGNORECASE,
+)
+
+
+def talk_lexicon(text: str) -> list[str]:
+    """从口播稿里抽识别词，不抽句子。
+
+    只留英文名、型号、配速、完赛时间、公里/心率/百分比、引号里的短名。
+    整句中文不进来，避免 whisper 把没说出口的稿子写进字幕。
+    拍摄分段名（open / run / close）和「不要说」那一行也不进来。
+    """
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: str) -> None:
+        term = re.sub(r"\s+", "", raw.strip()).strip(".,;:，。")
+        if not term or term.casefold() in _LEXICON_STOP or _SEGMENT_LABEL.fullmatch(term):
+            return
+        key = term.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(term)
+
+    text = "\n".join(line for line in text.splitlines() if not _NEG_INSTRUCTION.search(line))
+    for match in _QUOTE.finditer(text):
+        inner = match.group(1).strip()
+        if re.search(r"[。！？!?，,、；;：:]", inner):
+            continue
+        if 1 <= len(inner) <= 8:
+            add(inner)
+    stripped = _QUOTE.sub(" ", text)
+    stripped = re.sub(r"https?://\S+", " ", stripped)
+    for match in _RACE_TIME.finditer(stripped):
+        add(match.group(0))
+    stripped = _RACE_TIME.sub(" ", stripped)
+    for pattern in (_PACE, _PACE_CN, _RATIO, _NUM_UNIT, _MIXED_TOKEN):
+        for match in pattern.finditer(stripped):
+            add(match.group(0))
+    for match in _LATIN_TOKEN.finditer(stripped):
+        token = match.group(0)
+        letters = re.sub(r"[^A-Za-z]", "", token)
+        if token.casefold() in _LEXICON_STOP or len(letters) < 2:
+            continue
+        if len(token) < 3 and not token.isupper():
+            continue
+        add(token)
+    return found
+
+
+def merge_terms(*parts: str | None) -> str | None:
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        for term in re.split(r"[、,，;；]", part):
+            term = term.strip()
+            if not term:
+                continue
+            key = term.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(term)
+    return "、".join(out) or None
+
+
+def talk_terms(near: Path) -> str | None:
+    """同目录 talk.md 的词表。没有稿、或抽不出词，就返回 None。"""
+    folder = near if near.is_dir() else near.parent
+    talk = folder / "talk.md"
+    if not talk.is_file():
+        return None
+    terms = talk_lexicon(talk.read_text(encoding="utf-8"))
+    return "、".join(terms) or None
+
+
 def resolve_prompt(arg: str | None, near: Path) -> str | None:
+    """三个字幕脚本共用。显式 --prompt 原样用，不再并 talk.md，避免缓存键对不上。
+
+    不传时：episode.md 专名在前，talk.md 词表在后。只作识别提示和英文拼写统一。
+    """
     if arg is not None:
         return arg or None  # --prompt "" 显式不用提示
-    p = episode_terms(near)
-    if p:
-        print(f"[asr] 专名表取自 episode.md：{p}", file=sys.stderr)
-    return p
+    episode = episode_terms(near)
+    talk = talk_terms(near)
+    merged = merge_terms(episode, talk)
+    if merged:
+        src = []
+        if episode:
+            src.append("episode.md 专名")
+        if talk:
+            src.append("talk.md 词表")
+        print(f"[asr] 识别提示取自 {' + '.join(src)}（只作提示，不改字幕正文）：{merged}", file=sys.stderr)
+    return merged
 
 
 PROMPT_MAX_CHARS = 120  # whisper 提示预算约 224 token，超了从前面截掉；按顿号整词截，前面的词留住
 
 
-def cap_prompt(prompt: str | None, limit: int = PROMPT_MAX_CHARS) -> str | None:
+def cap_prompt(prompt: str | None, limit: int = PROMPT_MAX_CHARS, *, quiet: bool = False) -> str | None:
     """长专名表只喂前面一段给识别；拼写统一 fix_terms 仍用全表。"""
     if not prompt or len(prompt) <= limit:
         return prompt
@@ -190,7 +303,8 @@ def cap_prompt(prompt: str | None, limit: int = PROMPT_MAX_CHARS) -> str | None:
         if len(nxt) > limit:
             break
         out = nxt
-    print(f"[asr] 专名表 {len(prompt)} 字，识别提示只取前 {len(out)} 字（拼写统一仍用全表）", file=sys.stderr)
+    if not quiet:
+        print(f"[asr] 专名表 {len(prompt)} 字，识别提示只取前 {len(out)} 字（拼写统一仍用全表）", file=sys.stderr)
     return out or prompt[:limit]
 
 
@@ -302,8 +416,44 @@ def ensure_wav(src: Path) -> Path:
 
 # ---------- 模型 ----------
 
+WEAK_MODEL_RE = re.compile(r"(?:^|[._-])(?:tiny|base|small|medium)(?:[._-]|$)", re.I)
+
+
+def assert_model_allowed(model_dir: Path) -> None:
+    """弱模型直接拒绝。默认仍是 large-v3-turbo。三个脚本走同一道门。"""
+    if os.environ.get("P3_ASR_ALLOW_WEAK") == "1":
+        return
+    if WEAK_MODEL_RE.search(Path(model_dir).name):
+        raise SystemExit(
+            f"拒绝弱识别模型 {Path(model_dir).name}。默认 faster-whisper large-v3-turbo。"
+            "要换引擎，给一份不小于 large 的 CTranslate2 目录，"
+            "draft_subs、force_align、check_subs 用同一个 --model-dir。"
+        )
+
+
+def _is_default_turbo(model_dir: Path) -> bool:
+    model_dir = Path(model_dir).expanduser()
+    if model_dir.name != DEFAULT_MODEL_DIR.name:
+        return False
+    try:
+        return model_dir.resolve() == DEFAULT_MODEL_DIR.expanduser().resolve()
+    except OSError:
+        return False
+
+
 def ensure_model(model_dir: Path) -> Path:
-    """缺文件就从 ModelScope 下载（约 1.6 GB）。不碰 huggingface.co。"""
+    """默认目录缺文件才从 ModelScope 拉 large-v3-turbo。不往别的目录里灌这份模型。"""
+    model_dir = Path(model_dir).expanduser()
+    assert_model_allowed(model_dir)
+    if not _is_default_turbo(model_dir):
+        missing = [name for name in ("model.bin", "tokenizer.json") if not (model_dir / name).is_file()]
+        if missing or not model_dir.is_dir():
+            raise SystemExit(
+                f"识别模型目录不完整：{model_dir}（缺 {', '.join(missing) or '目录'}）。"
+                "默认仍是 faster-whisper large-v3-turbo。"
+                "换引擎时 draft_subs、force_align、check_subs 要用同一个 --model-dir。"
+            )
+        return model_dir
     model_dir.mkdir(parents=True, exist_ok=True)
     for name in MODEL_FILES:
         dst = model_dir / name
@@ -322,16 +472,31 @@ def ensure_model(model_dir: Path) -> Path:
     return model_dir
 
 
+def model_identity(model_dir: Path) -> str:
+    """缓存键的模型半段。换目录名或换 model.bin / config.json 的大小就失效。"""
+    model_dir = Path(model_dir).expanduser()
+    parts = [ENGINE_ID, model_dir.name]
+    for name in ("config.json", "model.bin"):
+        path = model_dir / name
+        if path.is_file():
+            parts.append(f"{name}:{path.stat().st_size}")
+    return "|".join(parts)
+
+
 _model = None
+_model_ident: str | None = None
 
 
 def get_model(model_dir: Path, compute_type: str = "int8"):
-    global _model
-    if _model is None:
+    global _model, _model_ident
+    model_dir = Path(model_dir).expanduser()
+    ident = model_identity(model_dir)
+    if _model is None or _model_ident != ident:
         from faster_whisper import WhisperModel
 
         ensure_model(model_dir)
         _model = WhisperModel(str(model_dir), device="cpu", compute_type=compute_type)
+        _model_ident = ident
     return _model
 
 
@@ -392,13 +557,35 @@ def transcribe_words(model, audio, *, prompt: str | None = None, offset: float =
     return out
 
 
-def cached_words(wav: Path, model_dir: Path, cache: Path | None, prompt: str | None) -> list[Word]:
+def words_cache_key(wav: Path, model_dir: Path, prompt: str | None) -> str:
+    """三个脚本共用。键里是引擎标识和截断后的提示，不是口头上的模型名。"""
     st = wav.stat()
-    key = hashlib.sha1(f"{wav.resolve()}|{st.st_size}|{int(st.st_mtime)}|{model_dir.name}|{prompt or ''}".encode()).hexdigest()
-    if cache and cache.is_file():
+    hinted = cap_prompt(prompt, quiet=True) or ""
+    raw = f"{wav.resolve()}|{st.st_size}|{int(st.st_mtime)}|{model_identity(model_dir)}|{hinted}"
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+def read_cached_words(cache: Path, key: str) -> list[Word] | None:
+    """对不上 key，或不是这份引擎写出的缓存，就当没有。旧缓存没有 engine 字段，同样作废。"""
+    if not cache.is_file():
+        return None
+    try:
         data = json.loads(cache.read_text(encoding="utf-8"))
-        if data.get("key") == key:
-            return [Word(**w) for w in data["words"]]
+    except json.JSONDecodeError:
+        return None
+    if data.get("key") != key or data.get("engine") != ENGINE_ID:
+        return None
+    return [Word(**w) for w in data["words"]]
+
+
+def cached_words(wav: Path, model_dir: Path, cache: Path | None, prompt: str | None) -> list[Word]:
+    model_dir = Path(model_dir).expanduser()
+    assert_model_allowed(model_dir)
+    key = words_cache_key(wav, model_dir, prompt)
+    if cache:
+        hit = read_cached_words(cache, key)
+        if hit is not None:
+            return hit
     t0 = time.time()
     print(f"[asr] 整条转写（词级时间）：{wav.name}，30 分钟音频在 M 系列 CPU 上约几分钟…", file=sys.stderr)
     words = transcribe_words(get_model(model_dir), load_audio(wav), prompt=prompt)
@@ -406,7 +593,15 @@ def cached_words(wav: Path, model_dir: Path, cache: Path | None, prompt: str | N
     if cache:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(
-            json.dumps({"key": key, "words": [w.__dict__ for w in words]}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "key": key,
+                    "engine": ENGINE_ID,
+                    "model": model_identity(model_dir),
+                    "words": [w.__dict__ for w in words],
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
     return words

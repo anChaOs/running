@@ -849,7 +849,13 @@ def freeze(table: dict) -> dict:
     return table
 
 
-def validate(table: dict, *, require_frozen: bool = False, check_subs_stale: bool = True) -> list[str]:
+def validate(
+    table: dict,
+    *,
+    require_frozen: bool = False,
+    check_subs_stale: bool = True,
+    check_overlays: bool = True,
+) -> list[str]:
     """返回问题列表。空列表表示时间表自洽。"""
     problems: list[str] = []
     if table.get("version") != VERSION:
@@ -906,21 +912,22 @@ def validate(table: dict, *, require_frozen: bool = False, check_subs_stale: boo
     _check_keep_partition(table, problems)
     total = program_duration(table) if program else 0.0
     current_signature = layout_signature(table)
-    for ov in table.get("overlays", []):
-        if "authored_signature" not in ov:
-            problems.append(f"overlay {ov.get('asset')} has no timeline signature; place it again before export")
-        elif not signatures_match(ov.get("authored_signature"), current_signature):
-            problems.append(f"overlay {ov.get('asset')} no longer matches the program timeline; refusing export")
-        try:
-            start = _finite(ov["program_start_s"], "overlay start")
-            end = _finite(ov["program_end_s"], "overlay end")
-        except ValueError as exc:
-            problems.append(str(exc))
-            continue
-        if end <= start:
-            problems.append(f"overlay {ov.get('asset')} ends before it starts")
-        elif program and end > total + 1e-3:
-            problems.append(f"overlay {ov.get('asset')} extends past the program")
+    if check_overlays:
+        for ov in table.get("overlays", []):
+            if "authored_signature" not in ov:
+                problems.append(f"overlay {ov.get('asset')} has no timeline signature; place it again before export")
+            elif not signatures_match(ov.get("authored_signature"), current_signature):
+                problems.append(f"overlay {ov.get('asset')} no longer matches the program timeline; refusing export")
+            try:
+                start = _finite(ov["program_start_s"], "overlay start")
+                end = _finite(ov["program_end_s"], "overlay end")
+            except ValueError as exc:
+                problems.append(str(exc))
+                continue
+            if end <= start:
+                problems.append(f"overlay {ov.get('asset')} ends before it starts")
+            elif program and end > total + 1e-3:
+                problems.append(f"overlay {ov.get('asset')} extends past the program")
     try:
         frame_timeline(table)
     except ValueError as exc:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """把人手改好的 subtitles.txt 强制对齐到成片音频。只改时间，不改字。
 
-1. faster-whisper large-v3-turbo 整条转写拿词级时间（缓存到 wav 旁边 *.words.json）
+1. 默认识别引擎 faster-whisper large-v3-turbo 拿词级时间（缓存到 wav 旁边 *.words.json；引擎和模型文件变了就重转）
 2. 定稿文字和识别字序列按字对齐，只用连续对上的字做锚点
 3. 对不上的条：在前后锚点之间切短窗，用这几条定稿文字当提示重听一次
 4. 还对不上：短窗内按人声时长比例分（标 interp，要人听）；窗太长就保留原时间（标 unanchored）
@@ -275,7 +275,7 @@ def main() -> int:
     ap.add_argument("--out", help="写到这里；默认覆盖 --txt")
     ap.add_argument("--model-dir", default=str(sc.DEFAULT_MODEL_DIR))
     ap.add_argument("--words-cache", help="默认 <wav>.words.json")
-    ap.add_argument("--prompt", help="专名表（只用来纠拼写），如 \"Personal Agent、Grok Bot\"")
+    ap.add_argument("--prompt", help="识别提示（只用来纠英文拼写）。不传则与 draft_subs 相同：专名 + talk.md 词表；显式传入不再并 talk.md")
     ap.add_argument("--report", help="对齐报告 JSON（默认 <wav>.align.json，放媒体目录 asr/，check_subs 会复用）")
     ap.add_argument("--no-guided", action="store_true", help="跳过短窗重听")
     args = ap.parse_args()
