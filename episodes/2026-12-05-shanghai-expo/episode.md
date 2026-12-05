@@ -31,4 +31,4 @@ media: ~/Movies/running-content/2026-12-05-shanghai-expo/
 
 - B 站：https://www.bilibili.com/video/BV1wskYzWEqL
 - YouTube：https://youtu.be/6vEYm0irrdA
-- 抖音：
+- 抖音：https://v.douyin.com/lwP0sm5eB1c/
