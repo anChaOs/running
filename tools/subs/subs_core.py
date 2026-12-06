@@ -267,8 +267,13 @@ def ensure_wav(src: Path) -> Path:
                         [
                             "ffmpeg", "-y", "-loglevel", "error",
                             "-i", str(clip_path),
-                            "-ss", f"{start_s:.6f}", "-t", f"{length_s:.6f}",
-                            "-vn", "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le",
+                            "-vn",
+                            "-af", (
+                                f"atrim=start={start_s:.6f}:end={start_s + length_s:.6f},"
+                                f"asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,"
+                                f"apad=whole_dur={length_s:.6f},atrim=0:{length_s:.6f}"
+                            ),
+                            "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le",
                             str(seg),
                         ],
                         check=True,
