@@ -108,8 +108,20 @@ def test_ensure_wav_pads_short_audio_slices_without_drift() -> None:
             ],
             check=True,
         )
+        # 先确认合成源片的音轨确实短于 2.00s，避免假阳
+        src_adur = float(
+            subprocess.check_output(
+                [
+                    "ffprobe", "-v", "error", "-select_streams", "a:0",
+                    "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", str(clip),
+                ],
+                text=True,
+            ).strip()
+        )
+        assert src_adur < 1.98, f"expected short audio < 1.98s, got {src_adur:.6f}s"
+
         edl_path = root / "review.edl"
-        # 连续 5 段各 2.00s → 期望总时长 10.000s（无 apad 会漂移 -0.30s）
+        # 连续 5 段各 2.00s → 期望总时长严格等于 10.000s（160000 采样）
         lines = ["# mpv EDL v0"] + [f"clip.mp4,0.000000,2.000000" for _ in range(5)]
         edl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -119,7 +131,7 @@ def test_ensure_wav_pads_short_audio_slices_without_drift() -> None:
             text=True,
         ).strip()
         dur = float(out)
-        assert abs(dur - 10.0) < 0.005, f"expected 10.000s, got {dur:.6f}s"
+        assert abs(dur - 10.0) < 0.001, f"expected 10.000s, got {dur:.6f}s"
 
 
 def main() -> int:

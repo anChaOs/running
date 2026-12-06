@@ -1589,6 +1589,11 @@ def whoosh_duration_s() -> float:
     return _WHOOSH_SECONDS
 
 
+def _wind_guard_frames(wind_n: int, whoosh_n: int) -> int:
+    """风刮要留下 wind_n*2+2 帧才画；whoosh 从接缝前跨到下一段。"""
+    return max(wind_n * 2 + 2, whoosh_n)
+
+
 def segment_blocked_starts(table: dict, fps: int = 30) -> set[int]:
     """这些成片帧不能当一段的第一帧，否则会从风刮或 xfade 中间切开。"""
     timeline = edl.frame_timeline(table, fps)
@@ -1607,8 +1612,7 @@ def segment_blocked_starts(table: dict, fps: int = 30) -> set[int]:
             continue
         wind_n = max(1, snap_frames(float(item["duration_s"]), fps))
         seam = int(host["program_start_frame"])
-        # 风刮要留下 wind_n*2+2 帧才画。whoosh 从接缝前 wind_n 帧开始，跨到下一段。
-        guard = max(wind_n * 2 + 2, whoosh_n)
+        guard = _wind_guard_frames(wind_n, whoosh_n)
         blocked.update(frame for frame in range(seam - guard + 1, seam + guard) if frame > 0)
     return blocked
 
@@ -1655,7 +1659,7 @@ def _wind_seams(table: dict, timeline: list[dict], fps: int) -> list[tuple[int, 
         wind_n = max(1, snap_frames(float(wind["duration_s"]), fps))
         seam = int(head["program_start_frame"])
         prev_start = int(timeline[acts[act_i - 1][0]]["program_start_frame"])
-        guard = max(wind_n * 2 + 2, whoosh_n)
+        guard = _wind_guard_frames(wind_n, whoosh_n)
         seams.append((seam, prev_start, guard))
     return seams
 
