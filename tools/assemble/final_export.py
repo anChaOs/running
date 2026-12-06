@@ -353,7 +353,7 @@ def wind_chain(src: str, dst: str, duration: float, width: int, height: int, fps
         f"color=c=black:s={width}x{height}:d={t}:r={fps},setsar=1,settb=1/{fps}[{bg}];"
         f"[{src}]dblur=angle=0:radius=46,setsar=1[{blur}];"
         f"[{bg}][{blur}]overlay=x='{x}':y=0:shortest=1,{fade},"
-        f"setpts=N/{fps}/TB,settb=1/{fps},trim=end_frame={max(1, int(round(float(duration) * fps)))},"
+        f"setpts=N/({fps}*TB),settb=1/{fps},trim=end_frame={max(1, int(round(float(duration) * fps)))},"
         f"format=yuv420p[{dst}]"
     )
 
@@ -380,13 +380,13 @@ def whip_chain(
     w_blur = f"pow(sin(PI*{p_b}),{blur_exp})"
     return ";".join(
         [
-            f"[{tail_a}]tpad=stop_mode=clone:stop={wind_n},trim=end_frame={total_n},setpts=N/{fps}/TB,settb=1/{fps}[{dst}ae]",
-            f"[{head_b}]tpad=start_mode=clone:start={wind_n},trim=end_frame={total_n},setpts=N/{fps}/TB,settb=1/{fps}[{dst}be]",
+            f"[{tail_a}]tpad=stop_mode=clone:stop={wind_n},trim=end_frame={total_n},setpts=N/({fps}*TB),settb=1/{fps}[{dst}ae]",
+            f"[{head_b}]tpad=start_mode=clone:start={wind_n},trim=end_frame={total_n},setpts=N/({fps}*TB),settb=1/{fps}[{dst}be]",
             f"[{dst}be][{dst}ae]hstack=inputs=2,split=2[{dst}ss][{dst}sb0]",
             f"[{dst}sb0]dblur=angle=0:radius={blur_radius}[{dst}sb]",
-            f"[{dst}ss]crop={width}:{height}:x='{crop_x}':y=0,format=yuv420p,setpts=N/{fps}/TB,settb=1/{fps}[{dst}cs]",
-            f"[{dst}sb]crop={width}:{height}:x='{crop_x}':y=0,format=yuv420p,setpts=N/{fps}/TB,settb=1/{fps}[{dst}cb]",
-            f"[{dst}cs][{dst}cb]blend=all_expr='A*(1-({w_blur}))+B*({w_blur})',format=yuv420p,setpts=N/{fps}/TB,settb=1/{fps},trim=end_frame={total_n}[{dst}]",
+            f"[{dst}ss]crop={width}:{height}:x='{crop_x}':y=0,format=yuv420p,setpts=N/({fps}*TB),settb=1/{fps}[{dst}cs]",
+            f"[{dst}sb]crop={width}:{height}:x='{crop_x}':y=0,format=yuv420p,setpts=N/({fps}*TB),settb=1/{fps}[{dst}cb]",
+            f"[{dst}cs][{dst}cb]blend=all_expr='A*(1-({w_blur}))+B*({w_blur})',format=yuv420p,setpts=N/({fps}*TB),settb=1/{fps},trim=end_frame={total_n}[{dst}]",
         ]
     )
 
@@ -1025,7 +1025,7 @@ def _opening_video(
     half = 0.5 / fps
     expr = "+".join(f"gte(t\\,{start - half:.6f})*lt(t\\,{end - half:.6f})" for start, end in ranges)
     frames = sum(int(round((end - start) * fps)) for start, end in ranges)
-    head = f"fps={fps}:start_time=0,select='{expr}',setpts=N/{fps}/TB,trim=end_frame={frames}"
+    head = f"fps={fps}:start_time=0,select='{expr}',setpts=N/({fps}*TB),trim=end_frame={frames}"
     label = f"ov{input_index}"
     parts.append(f"[{input_index}:v]{head},{_picture_chain(width, height, fps)}[{label}]")
     return label
@@ -1165,24 +1165,24 @@ def build_program_filter(
         frames = act_frames[act_i]
         tag = f"rw{act[0]}"
         if in_n and out_n:
-            parts.append(f"[{vlabel}]split=3[{tag}h][{tag}m][{tag}t]")
-            parts.append(f"[{tag}h]trim=end_frame={in_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}hr]")
-            parts.append(f"[{tag}m]trim=start_frame={in_n}:end_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}body]")
-            parts.append(f"[{tag}t]trim=start_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}tr]")
+            parts.append(f"[{vlabel}]segment=frames={in_n}|{frames - out_n}[{tag}h][{tag}m][{tag}t]")
+            parts.append(f"[{tag}h]setpts=N/({fps}*TB),settb=1/{fps}[{tag}hr]")
+            parts.append(f"[{tag}m]setpts=N/({fps}*TB),settb=1/{fps}[{tag}body]")
+            parts.append(f"[{tag}t]setpts=N/({fps}*TB),settb=1/{fps}[{tag}tr]")
             act_head.append(f"{tag}hr")
             act_body.append(f"{tag}body")
             act_tail.append(f"{tag}tr")
         elif out_n:
-            parts.append(f"[{vlabel}]split=2[{tag}m][{tag}t]")
-            parts.append(f"[{tag}m]trim=end_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}body]")
-            parts.append(f"[{tag}t]trim=start_frame={frames - out_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}tr]")
+            parts.append(f"[{vlabel}]segment=frames={frames - out_n}[{tag}m][{tag}t]")
+            parts.append(f"[{tag}m]setpts=N/({fps}*TB),settb=1/{fps}[{tag}body]")
+            parts.append(f"[{tag}t]setpts=N/({fps}*TB),settb=1/{fps}[{tag}tr]")
             act_head.append(None)
             act_body.append(f"{tag}body")
             act_tail.append(f"{tag}tr")
         elif in_n:
-            parts.append(f"[{vlabel}]split=2[{tag}h][{tag}m]")
-            parts.append(f"[{tag}h]trim=end_frame={in_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}hr]")
-            parts.append(f"[{tag}m]trim=start_frame={in_n},setpts=N/{fps}/TB,settb=1/{fps}[{tag}body]")
+            parts.append(f"[{vlabel}]segment=frames={in_n}[{tag}h][{tag}m]")
+            parts.append(f"[{tag}h]setpts=N/({fps}*TB),settb=1/{fps}[{tag}hr]")
+            parts.append(f"[{tag}m]setpts=N/({fps}*TB),settb=1/{fps}[{tag}body]")
             act_head.append(f"{tag}hr")
             act_body.append(f"{tag}body")
             act_tail.append(None)
@@ -1553,6 +1553,10 @@ def program_input_args(
 # 大约两分钟。整片那张图在 16GB 上足迹随成片时间涨，两分钟是留给桌面程序的上限。
 # 画面分段之后音频整片只混一次，段间不再有 AAC 接缝。
 SEGMENT_MAX_S = 120.0
+# 甩镜需要取上一段末尾几帧，ffmpeg 的 hstack 会在正文排空前把整段前驱正文垫进内存
+# （1080p yuv420p 每秒约 93MB）。一段内累计甩镜前驱超过此秒数时，在接缝前 guard 处拆段，
+# 把单段峰值内存压在 ~2GB 内。
+SEGMENT_WHIP_BUFFER_MAX_S = 20.0
 # 只并掉片尾的零头。10 秒以内不再单独开一段。
 SEGMENT_TAIL_MERGE_S = 10.0
 # 小分段图用 3。整片上百个 auto_scale 才会在默认多线程下 EAGAIN，那种图不再建。
@@ -1585,6 +1589,11 @@ def whoosh_duration_s() -> float:
     return _WHOOSH_SECONDS
 
 
+def _wind_guard_frames(wind_n: int, whoosh_n: int) -> int:
+    """风刮要留下 wind_n*2+2 帧才画；whoosh 从接缝前跨到下一段。"""
+    return max(wind_n * 2 + 2, whoosh_n)
+
+
 def segment_blocked_starts(table: dict, fps: int = 30) -> set[int]:
     """这些成片帧不能当一段的第一帧，否则会从风刮或 xfade 中间切开。"""
     timeline = edl.frame_timeline(table, fps)
@@ -1603,8 +1612,7 @@ def segment_blocked_starts(table: dict, fps: int = 30) -> set[int]:
             continue
         wind_n = max(1, snap_frames(float(item["duration_s"]), fps))
         seam = int(host["program_start_frame"])
-        # 风刮要留下 wind_n*2+2 帧才画。whoosh 从接缝前 wind_n 帧开始，跨到下一段。
-        guard = max(wind_n * 2 + 2, whoosh_n)
+        guard = _wind_guard_frames(wind_n, whoosh_n)
         blocked.update(frame for frame in range(seam - guard + 1, seam + guard) if frame > 0)
     return blocked
 
@@ -1633,10 +1641,57 @@ def _choose_segment_end(start: int, total: int, blocked: set[int], max_frames: i
     return cut
 
 
+def _wind_seams(table: dict, timeline: list[dict], fps: int) -> list[tuple[int, int, int]]:
+    """返回每个甩镜转场的 (接缝帧, 前驱 act 起点帧, 保护宽度帧)。"""
+    whoosh_n = max(1, snap_frames(whoosh_duration_s(), fps))
+    winds = {str(item.get("before_id")): item for item in edl.wind_transitions(table)}
+    if not winds:
+        return []
+    acts = _program_acts(timeline, set(winds))
+    seams: list[tuple[int, int, int]] = []
+    for act_i in range(1, len(acts)):
+        head = timeline[acts[act_i][0]]
+        if int(head["fade_frames"]):
+            continue
+        wind = winds.get(str(head["id"]))
+        if not wind:
+            continue
+        wind_n = max(1, snap_frames(float(wind["duration_s"]), fps))
+        seam = int(head["program_start_frame"])
+        prev_start = int(timeline[acts[act_i - 1][0]]["program_start_frame"])
+        guard = _wind_guard_frames(wind_n, whoosh_n)
+        seams.append((seam, prev_start, guard))
+    return seams
+
+
+def _cap_whip_buffer_end(
+    start: int,
+    end: int,
+    seams: list[tuple[int, int, int]],
+    blocked: set[int],
+    max_whip_frames: int,
+) -> int:
+    """若段内甩镜前驱累计超过预算，在超限甩镜前最近的非阻塞帧拆段。"""
+    buffered = 0
+    for seam, prev_start, guard in seams:
+        if seam <= start:
+            continue
+        if seam >= end:
+            break
+        pre = seam - max(start, prev_start)
+        if buffered + pre > max_whip_frames:
+            for frame in range(min(end, seam - guard), start, -1):
+                if frame not in blocked:
+                    return frame
+        buffered += pre
+    return end
+
+
 def plan_confirmed_segments(
     table: dict,
     fps: int = 30,
     max_s: float = SEGMENT_MAX_S,
+    max_whip_buffer_s: float = SEGMENT_WHIP_BUFFER_MAX_S,
 ) -> list[ExportSegment]:
     """把成片切成大约 max_s 秒的段。段界只落在硬切上，不落在风刮或 xfade 里面。"""
     timeline = edl.frame_timeline(table, fps)
@@ -1646,11 +1701,15 @@ def plan_confirmed_segments(
         raise ValueError("segment length must be positive")
     total = int(timeline[-1]["program_start_frame"] + timeline[-1]["frames"])
     max_frames = max(1, int(round(float(max_s) * fps)))
+    max_whip_frames = max(1, int(round(float(max_whip_buffer_s) * fps))) if max_whip_buffer_s > 0 else 0
     blocked = segment_blocked_starts(table, fps)
+    seams = _wind_seams(table, timeline, fps)
     segments: list[ExportSegment] = []
     start = 0
     while start < total:
         end = _choose_segment_end(start, total, blocked, max_frames, fps)
+        if max_whip_frames and seams:
+            end = _cap_whip_buffer_end(start, end, seams, blocked, max_whip_frames)
         if end <= start:
             raise RuntimeError("confirmed segment did not advance")
         if start != 0 and start in blocked:
@@ -2130,7 +2189,10 @@ def _export_from_program(args, media_dir: Path) -> int:
     worker_count = hud.HUD_EXPORT_JOBS if args.jobs is None else args.jobs
     if worker_count < 1:
         raise SystemExit("--jobs must be >= 1")
-    if hud.alphas_ready(media_dir, table, fps=fps):
+    if not jobs:
+        alpha_paths = []
+        print("HUD alpha skipped (no HUD segments)", flush=True)
+    elif hud.alphas_ready(media_dir, table, fps=fps):
         alpha_paths = hud.planned_alpha_paths(media_dir, table, fps=fps)
         print("HUD alpha reused", flush=True)
     else:

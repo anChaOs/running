@@ -263,12 +263,20 @@ def ensure_wav(src: Path) -> Path:
                 concat_lines: list[str] = []
                 for idx, (clip_path, start_s, length_s) in enumerate(rows):
                     seg = tmp_dir / f"{idx:04d}.wav"
+                    samples = max(1, int(round(length_s * SR)))
                     subprocess.run(
                         [
                             "ffmpeg", "-y", "-loglevel", "error",
                             "-i", str(clip_path),
-                            "-ss", f"{start_s:.6f}", "-t", f"{length_s:.6f}",
-                            "-vn", "-ac", "1", "-ar", str(SR), "-c:a", "pcm_s16le",
+                            "-vn",
+                            "-af", (
+                                f"atrim=start={start_s:.6f}:end={start_s + length_s:.6f},"
+                                f"asetpts=PTS-STARTPTS,"
+                                f"aresample={SR}:async=1:first_pts=0,"
+                                f"aformat=sample_rates={SR}:channel_layouts=mono,"
+                                f"apad=whole_len={samples},atrim=end_sample={samples}"
+                            ),
+                            "-c:a", "pcm_s16le",
                             str(seg),
                         ],
                         check=True,
