@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Local CLI to trigger remote Bilibili dual-cover upload via GCS + GCP Cloud Run Jobs.
+"""Local CLI to trigger remote Bilibili dual-cover upload via GCS + Cloud Run Jobs or Tokyo SSH.
 
 Shares gs://<bucket>/staging/<slug>/video.mp4 with youtube_cloud.py so the Mac only
 uploads the large video once. Reuse requires the same byte size and the same sha256
 recorded in staging/<slug>/bili_metadata.json or metadata.json.
 
+Runners:
+  cloud-run  GCP Cloud Run Job in us-west1 (default line: ws)
+  ssh        Remote SSH host such as aliyun_jp in Tokyo (default line: qn; 0 GCP egress within 100 GB/mo)
+
 Subcommands:
-  upload        Stage covers + bili_metadata.json (+ video.mp4 if missing) and execute Cloud Run Job
+  upload        Stage covers + bili_metadata.json (+ video.mp4 if missing) and trigger remote upload
   result        Fetch gs://<bucket>/results/<slug>-bili.json and mark bilibili: done
-  sync-cookies  Upload local biliup cookies.json to GCP Secret Manager (bilibili-cookies)
+  sync-cookies  Sync local biliup cookies.json to Secret Manager (cloud-run) or remote SSH host (ssh)
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,7 +44,12 @@ DEFAULT_REGION = "us-west1"
 DEFAULT_JOB = "running-bili-upload"
 DEFAULT_SECRET = "bilibili-cookies"
 DEFAULT_LINE = "ws"
+DEFAULT_SSH_LINE = "qn"
 DEFAULT_LIMIT = 6
+DEFAULT_RUNNER = "cloud-run"
+RUNNERS = ("cloud-run", "ssh")
+DEFAULT_SSH_HOST = "aliyun_jp"
+DEFAULT_REMOTE_DIR = "~/bili-uploader"
 RUN_RECORD = "bilibili-upload-run.json"
 
 
@@ -328,11 +338,85 @@ def build_execute_cmd(
     return cmd
 
 
-def resolve_line(args: argparse.Namespace, cfg: dict[str, Any]) -> str:
-    """CLI flag wins. Omitted flag uses config default_line, then ws."""
+def _remote_dir_expr(remote_dir: str) -> str:
+    """Allow leading ~/ expansion on the remote shell while quoting the rest safely."""
+    if remote_dir == "~":
+        return '"$HOME"'
+    if remote_dir.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(remote_dir[2:])
+    return shlex.quote(remote_dir)
+
+
+def build_ssh_execute_cmd(
+    *,
+    ssh_host: str,
+    remote_dir: str,
+    slug: str,
+    bucket: str,
+    line: str,
+    limit: int,
+    wait: bool,
+    keep_staging: bool,
+    run_id: str,
+) -> list[str]:
+    """Build ssh command that reads GCS token from stdin (0600 temp file) and runs ssh_worker.py."""
+    rdir = _remote_dir_expr(remote_dir)
+    token_path = f"/tmp/bili-token-{slug}-{run_id}"
+    log_path = f"/tmp/bili-upload-{slug}.log"
+    keep_flag = "--keep-staging" if keep_staging else "--no-keep-staging"
+    worker_args = " ".join([
+        "--slug", shlex.quote(slug),
+        "--bucket", shlex.quote(bucket),
+        "--cookie-file", f"{rdir}/cookies.json",
+        "--token-file", shlex.quote(token_path),
+        "--line", shlex.quote(line),
+        "--limit", str(limit),
+        "--run-id", shlex.quote(run_id),
+        keep_flag,
+    ])
+    py_pick = f'PY={rdir}/.venv/bin/python; [ -x "$PY" ] || PY=python3'
+    write_tok = (
+        f"umask 077 && cat > {shlex.quote(token_path)} && chmod 600 {shlex.quote(token_path)}"
+    )
+    if wait:
+        launch = f'"$PY" -u {rdir}/ssh_worker.py {worker_args}'
+    else:
+        launch = (
+            f'nohup "$PY" -u {rdir}/ssh_worker.py {worker_args} '
+            f'</dev/null >{shlex.quote(log_path)} 2>&1 & '
+            f'echo "PID=$! LOG={log_path}"'
+        )
+    remote_cmd = f"{write_tok} && {py_pick} && {launch}"
+    return ["ssh", ssh_host, remote_cmd]
+
+
+def print_gcloud_access_token(gcloud: str) -> str:
+    proc = subprocess.run(
+        [gcloud, "auth", "print-access-token"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    token = proc.stdout.strip()
+    if not token:
+        raise RuntimeError("gcloud auth print-access-token returned empty token")
+    return token
+
+
+def resolve_runner(args: argparse.Namespace, cfg: dict[str, Any]) -> str:
+    """CLI flag wins. Omitted flag uses config runner, then cloud-run."""
+    if getattr(args, "runner", None):
+        return str(args.runner)
+    return str(cfg.get("runner") or DEFAULT_RUNNER)
+
+
+def resolve_line(args: argparse.Namespace, cfg: dict[str, Any], runner: str = DEFAULT_RUNNER) -> str:
+    """CLI flag wins. Omitted flag uses config default_line, then qn (ssh) or ws (cloud-run)."""
     if args.line:
         return str(args.line)
-    return str(cfg.get("default_line") or DEFAULT_LINE)
+    if cfg.get("default_line"):
+        return str(cfg["default_line"])
+    return DEFAULT_SSH_LINE if runner == "ssh" else DEFAULT_LINE
 
 
 def resolve_limit(args: argparse.Namespace, cfg: dict[str, Any]) -> int:
@@ -348,15 +432,22 @@ def cmd_upload(args: argparse.Namespace) -> int:
     episode_dir = resolve_episode_dir(media_dir, args.episode_dir)
 
     cfg = load_config()
+    runner = resolve_runner(args, cfg)
     project = args.project or cfg.get("project") or ""
     region = args.region or cfg.get("region") or DEFAULT_REGION
     job = args.job or cfg.get("job") or DEFAULT_JOB
+    ssh_host = args.ssh_host or cfg.get("ssh_host") or DEFAULT_SSH_HOST
+    remote_dir = args.remote_dir or cfg.get("remote_dir") or DEFAULT_REMOTE_DIR
     bucket = args.bucket or cfg.get("bucket") or (f"running-yt-stage-{project}" if project else "")
-    line = resolve_line(args, cfg)
+    line = resolve_line(args, cfg, runner)
     limit = resolve_limit(args, cfg)
 
-    if not project or not bucket:
+    if runner not in RUNNERS:
+        raise SystemExit(f"unknown runner {runner}; choose from {', '.join(RUNNERS)}")
+    if runner == "cloud-run" and (not project or not bucket):
         raise SystemExit("Missing GCP project or bucket. Run tools/publish/cloud_bili/deploy.sh <PROJECT_ID> first.")
+    if runner == "ssh" and (not bucket or not ssh_host):
+        raise SystemExit("Missing GCS bucket or SSH host. Run tools/publish/cloud_bili/deploy_ssh.sh <SSH_HOST> first.")
     if line not in bu.LINES:
         known = ", ".join(bu.LINES)
         raise SystemExit(f"unknown line {line}; choose from {known}")
@@ -370,6 +461,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
     meta["run_id"] = run_id
     slug = meta["slug"]
     print(f"Slug   : {slug}", flush=True)
+    print(f"Runner : {runner}" + (f" ({ssh_host})" if runner == "ssh" else f" ({region}/{job})"), flush=True)
     print(f"Line   : {line} (limit={limit})", flush=True)
     print(f"Title  : {meta['title']}", flush=True)
     print(f"Video  : {video_path.name} ({meta['video_bytes'] / (1024 ** 3):.2f} GiB)", flush=True)
@@ -391,34 +483,57 @@ def cmd_upload(args: argparse.Namespace) -> int:
         write_run_id(media_dir, slug, run_id)
         log_timeline.start(media_dir, bu.STEP)
 
-    exec_cmd = build_execute_cmd(
-        gcloud,
-        project=project,
-        region=region,
-        job=job,
-        slug=slug,
-        bucket=bucket,
-        line=line,
-        limit=limit,
-        wait=args.wait,
-        keep_staging=args.keep_staging,
-        run_id=run_id,
-    )
-    print(f"[cloud-run] $ {' '.join(exec_cmd)}", flush=True)
-    if args.dry_run:
-        return 0
-
-    try:
-        subprocess.run(exec_cmd, check=True)
-    except subprocess.CalledProcessError as exc:
-        log_timeline.fail(media_dir, bu.STEP, rc=exc.returncode, note="cloud run execute failed")
-        raise
+    if runner == "ssh":
+        exec_cmd = build_ssh_execute_cmd(
+            ssh_host=ssh_host,
+            remote_dir=remote_dir,
+            slug=slug,
+            bucket=bucket,
+            line=line,
+            limit=limit,
+            wait=args.wait,
+            keep_staging=args.keep_staging,
+            run_id=run_id,
+        )
+        print(f"[ssh:{ssh_host}] $ {' '.join(exec_cmd)}", flush=True)
+        if args.dry_run:
+            return 0
+        try:
+            token = print_gcloud_access_token(gcloud)
+            subprocess.run(exec_cmd, input=token + "\n", text=True, check=True)
+        except (subprocess.CalledProcessError, RuntimeError) as exc:
+            rc = exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1
+            log_timeline.fail(media_dir, bu.STEP, rc=rc, note=f"ssh execute failed ({ssh_host})")
+            raise
+    else:
+        exec_cmd = build_execute_cmd(
+            gcloud,
+            project=project,
+            region=region,
+            job=job,
+            slug=slug,
+            bucket=bucket,
+            line=line,
+            limit=limit,
+            wait=args.wait,
+            keep_staging=args.keep_staging,
+            run_id=run_id,
+        )
+        print(f"[cloud-run] $ {' '.join(exec_cmd)}", flush=True)
+        if args.dry_run:
+            return 0
+        try:
+            subprocess.run(exec_cmd, check=True)
+        except subprocess.CalledProcessError as exc:
+            log_timeline.fail(media_dir, bu.STEP, rc=exc.returncode, note="cloud run execute failed")
+            raise
 
     if args.wait:
         return cmd_result(args)
 
+    who = f"SSH worker on {ssh_host}" if runner == "ssh" else "Cloud Run Job"
     print(
-        "\nCloud Run Job triggered asynchronously! You can safely close/sleep your Mac now.\n"
+        f"\n{who} triggered asynchronously! You can safely close/sleep your Mac now.\n"
         "Check result later with:\n"
         f"  .venv/bin/python tools/publish/bilibili_cloud.py result --media-dir {media_dir}",
         flush=True,
@@ -430,9 +545,11 @@ def cmd_result(args: argparse.Namespace) -> int:
     media_dir = Path(args.media_dir).expanduser().resolve()
     slug = media_dir.name
     cfg = load_config()
+    runner = resolve_runner(args, cfg)
     project = args.project or cfg.get("project") or ""
     region = args.region or cfg.get("region") or DEFAULT_REGION
     job = args.job or cfg.get("job") or DEFAULT_JOB
+    ssh_host = args.ssh_host or cfg.get("ssh_host") or DEFAULT_SSH_HOST
     bucket = args.bucket or cfg.get("bucket") or (f"running-yt-stage-{project}" if project else "")
     if not bucket:
         raise SystemExit("Missing GCS bucket.")
@@ -441,8 +558,14 @@ def cmd_result(args: argparse.Namespace) -> int:
     gs_res = f"gs://{bucket}/results/{slug}-bili.json"
     proc = subprocess.run([gcloud, "storage", "cat", gs_res], capture_output=True, text=True, check=False)
     if proc.returncode != 0:
-        print(f"Result not ready yet at {gs_res}. Checking recent executions...", flush=True)
-        if project:
+        print(f"Result not ready yet at {gs_res}. Checking remote status...", flush=True)
+        if runner == "ssh" and ssh_host:
+            log_path = f"/tmp/bili-upload-{slug}.log"
+            subprocess.run(
+                ["ssh", ssh_host, f"tail -n 20 {shlex.quote(log_path)} 2>/dev/null || echo '(no log yet)'"],
+                check=False,
+            )
+        elif project:
             subprocess.run(
                 [gcloud, "run", "jobs", "executions", "list", "--job", job, "--project", project, "--region", region, "--limit", "5"],
                 check=False,
@@ -483,7 +606,8 @@ def cmd_result(args: argparse.Namespace) -> int:
         return 1
 
     url = payload.get("url", "")
-    note = f"{bvid} {url} (gcs-{payload.get('line', 'ws')})".strip()
+    via = "ssh" if payload.get("runner") == "ssh" else "gcs"
+    note = f"{bvid} {url} ({via}-{payload.get('line', 'ws')})".strip()
     log_timeline.end(media_dir, bu.STEP, note=note)
     todo_list.mark(media_dir, "bilibili", "done")
     print(f"\nVerified bilibili: done in {media_dir / 'logs' / 'todo.md'} ({url})", flush=True)
@@ -494,6 +618,21 @@ def cmd_sync_cookies(args: argparse.Namespace) -> int:
     cookie_path = Path(args.cookies).expanduser()
     bu.load_cookies(cookie_path)
     cfg = load_config()
+    runner = resolve_runner(args, cfg)
+    if runner == "ssh":
+        ssh_host = args.ssh_host or cfg.get("ssh_host") or DEFAULT_SSH_HOST
+        remote_dir = args.remote_dir or cfg.get("remote_dir") or DEFAULT_REMOTE_DIR
+        rdir = _remote_dir_expr(remote_dir)
+        scp_cmd = ["scp", "-q", str(cookie_path), f"{ssh_host}:{remote_dir}/cookies.json"]
+        chmod_cmd = ["ssh", ssh_host, f"chmod 600 {rdir}/cookies.json"]
+        print(f"[ssh:{ssh_host}] $ {' '.join(scp_cmd)}", flush=True)
+        if not args.dry_run:
+            subprocess.run(["ssh", ssh_host, f"mkdir -p {rdir} && chmod 700 {rdir}"], check=True)
+            subprocess.run(scp_cmd, check=True)
+            subprocess.run(chmod_cmd, check=True)
+        print(f"Synced {cookie_path} -> {ssh_host}:{remote_dir}/cookies.json", flush=True)
+        return 0
+
     project = args.project or cfg.get("project") or ""
     secret = args.secret or cfg.get("secret_name") or DEFAULT_SECRET
     if not project:
@@ -512,22 +651,28 @@ def cmd_sync_cookies(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Cloud Run Jobs Bilibili dual-cover upload CLI")
+    ap = argparse.ArgumentParser(description="Remote Bilibili dual-cover upload CLI (Cloud Run or SSH)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    up = sub.add_parser("upload", help="Stage to GCS (reusing video.mp4 if present) and execute Cloud Run Job")
+    def add_runner_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--runner", choices=RUNNERS, default=None, help="Remote runner: cloud-run or ssh")
+        sp.add_argument("--ssh-host", default=None, help="SSH host alias for --runner ssh (default: aliyun_jp)")
+        sp.add_argument("--remote-dir", default=None, help="Remote worker dir for --runner ssh (default: ~/bili-uploader)")
+
+    up = sub.add_parser("upload", help="Stage to GCS (reusing video.mp4 if present) and trigger remote upload")
     up.add_argument("--media-dir", required=True)
     up.add_argument("--episode-dir")
     up.add_argument("--project")
     up.add_argument("--region")
     up.add_argument("--job")
     up.add_argument("--bucket")
+    add_runner_args(up)
     up.add_argument(
         "-l",
         "--line",
         default=None,
         choices=tuple(bu.LINES),
-        help="UPOS line. Omitted: config default_line, then ws",
+        help="UPOS line. Omitted: config default_line, then qn (ssh) or ws (cloud-run)",
     )
     up.add_argument(
         "--limit",
@@ -543,18 +688,20 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--dry-run", action="store_true")
     up.set_defaults(func=cmd_upload)
 
-    res = sub.add_parser("result", help="Fetch Bilibili Cloud Run Job result JSON and mark bilibili done")
+    res = sub.add_parser("result", help="Fetch Bilibili remote upload result JSON and mark bilibili done")
     res.add_argument("--media-dir", required=True)
     res.add_argument("--project")
     res.add_argument("--region")
     res.add_argument("--job")
     res.add_argument("--bucket")
+    add_runner_args(res)
     res.set_defaults(func=cmd_result)
 
-    sc = sub.add_parser("sync-cookies", help="Sync local biliup cookies.json to GCP Secret Manager")
+    sc = sub.add_parser("sync-cookies", help="Sync local biliup cookies.json to Secret Manager or SSH host")
     sc.add_argument("--cookies", default=str(bu.DEFAULT_COOKIE))
     sc.add_argument("--project")
     sc.add_argument("--secret")
+    add_runner_args(sc)
     sc.add_argument("--dry-run", action="store_true")
     sc.set_defaults(func=cmd_sync_cookies)
 
