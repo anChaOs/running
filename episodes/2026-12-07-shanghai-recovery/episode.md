@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-07-shanghai-recovery/
 
 - B 站：https://www.bilibili.com/video/BV14AkSzkEzC
 - YouTube：https://youtu.be/wmYfdVCVxYM
-- 抖音：
+- 抖音：https://v.douyin.com/yK06zPaF2tw/
