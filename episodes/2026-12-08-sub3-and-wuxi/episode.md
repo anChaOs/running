@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-08-sub3-and-wuxi/
 
 - B 站：https://www.bilibili.com/video/BV1yykozoE7z
 - YouTube：https://youtu.be/hjfmSovkPGM
-- 抖音：
+- 抖音：https://v.douyin.com/9hq6H86fNAU/
