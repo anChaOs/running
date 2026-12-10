@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""封面三比例排版：真人抠图 + 粗白描边 + 创意底 + 大字 → 16:9 / 4:3 / 3:4。
+"""封面三比例排版：真人抠图 + 创意底 + 大字 → 16:9 / 4:3 / 3:4。
 
-只做「排版 + 合成」这一步，把每期手工重复的活固定下来：
+这是图像模型不可用时的断路备用，不是频道封面的默认样子。
+默认不再画粗白贴纸边，也不再用琥珀金大字。旧样子只在 --legacy-sticker。
   - 人像：已抠好的 RGBA PNG（推荐），或原自拍 + 本机装了 rembg 时自动抠
   - 背景：AI／设计底图（任意尺寸，按比例 cover 裁切；不要用 HUD preview）
-  - 字：多行封面句分出焦点（更大、强调色、略松字距、白边黑描边），其余行更小且换色；
+  - 字：多行封面句分出焦点（更大、纸白、略松字距、软投影），其余行更小且换色；
     系列名「破三实验室」仍更小。人物缩放和落点不动，抠图里的手和手势保持入画。
 三个比例各自重排人物和字，不是从 16:9 裁出来。脚本不打开任何图片查看器。
 
@@ -52,11 +53,13 @@ SERIES_MIN_FRAC = 0.045  # 系列名也有下限，保证可读
 SERIES_TRACK_EM = 0.14   # 系列名当标签，字距略松
 THUMB_W = 320            # 手机信息流小图宽度，自检用
 THUMB_MIN_PX = 22        # 小图上焦点行字高至少这么多像素
-# 焦点行默认琥珀金。次行白，更小的一档暖米。纯白焦点会和次行糊成一片，所以近白改回金。
-FOCAL_RGB = (255, 208, 48)
-SUPPORT_RGB = (255, 255, 255)
-TERTIARY_RGB = (255, 228, 176)
-SERIES_RGB = (255, 214, 0)
+# 焦点行默认纸白。次行冷灰，更小的一档再暗一档，靠字号和颜色分开，不靠金。
+# 近白仍收成纸白，避免和纯白次行糊在一起。琥珀金只留给 --legacy-sticker。
+FOCAL_RGB = (255, 252, 247)
+LEGACY_FOCAL = (255, 208, 48)
+SUPPORT_RGB = (198, 208, 216)
+TERTIARY_RGB = (164, 170, 176)
+SERIES_RGB = (214, 206, 194)
 INK = (10, 10, 10, 255)
 EDGE_RGB = (255, 255, 255, 255)
 
@@ -84,7 +87,7 @@ def _near(a: tuple[int, ...], b: tuple[int, ...], tol: int = 18) -> bool:
 
 
 def resolve_focal_color(color: tuple[int, ...]) -> tuple[int, int, int, int]:
-    """焦点行填色。接近纯白（旧的整句默认）改回琥珀金，保证和白字次行分开。"""
+    """焦点行填色。接近纯白收成纸白，和冷灰次行分开。金色要显式传入。"""
     rgb = tuple(int(c) for c in color[:3])
     if _near(rgb, (255, 255, 255)):
         rgb = FOCAL_RGB
@@ -104,15 +107,24 @@ def parse_title_color(text: str) -> tuple[int, int, int, int]:
     return resolve_focal_color(rgb)
 
 
+_NUMBER_HOOK = re.compile(
+    r"^(?:\d[\d./:%.'’′]*|\d[\d.]*(?:km|公里|千米|%|％))$",
+    re.IGNORECASE,
+)
+
+
 def _hook_line(line: str) -> bool:
-    """数字或拉丁钩子（80/20、10km、Go Ultra）单独当焦点。"""
-    if re.search(r"\d", line):
-        return True
+    """短数字钩子（80/20、10km、3:30）或拉丁钩子（Go Ultra）单独当焦点。
+
+    整行几乎就是数字、配速、比例或公里。句子里夹数字不算，「第3次」「第12次」也不算。
+    """
     compact = re.sub(r"\s+", "", line)
     if not compact:
         return False
     latin = sum(1 for ch in compact if ("A" <= ch <= "Z") or ("a" <= ch <= "z"))
-    return latin >= 2 and latin / len(compact) >= 0.5
+    if latin >= 2 and latin / len(compact) >= 0.5:
+        return True
+    return _NUMBER_HOOK.fullmatch(compact) is not None
 
 
 def focal_index(lines: list[str]) -> int:
@@ -306,6 +318,13 @@ def precheck_title(lines: list[str], font_path: str | Path, focal_color: tuple[i
             )
 
 
+def finish_person(person: Image.Image, frac: float) -> Image.Image:
+    """默认不描边。frac>0 才垫白边，那是 --legacy-sticker。"""
+    if frac <= 0:
+        return trim(person)
+    return outline(person, frac)
+
+
 def trim(im: Image.Image) -> Image.Image:
     box = im.getchannel("A").point(lambda a: 255 if a > 16 else 0).getbbox()
     return im.crop(box) if box else im
@@ -431,10 +450,10 @@ def _line_origin(x: int, align: str, block_w: int, line_w: int) -> int:
     return x + (block_w - line_w) // 2
 
 
-def draw_label(img, x, y, text, size, font_path, color, align="left", track_em=SERIES_TRACK_EM):
-    """系列名：小一号、略松字距，不跟焦点行抢同一套描边。"""
+def draw_label(img, x, y, text, size, font_path, color, align="left", track_em=SERIES_TRACK_EM, sticker=False):
+    """系列名：小一号、略松字距。默认只有软投影；贴纸描边只在 legacy。"""
     font = ImageFont.truetype(str(font_path), size)
-    stroke = max(3, size // 14)
+    stroke = max(3, size // 14) if sticker else 0
     tracking = glyph_tracking(size, track_em)
     width = tracked_width(font, text, tracking, stroke)
     origin = _line_origin(x, align, width, width)
@@ -447,8 +466,8 @@ def draw_label(img, x, y, text, size, font_path, color, align="left", track_em=S
     return width, size
 
 
-def draw_title_block(img, x, y, lines, layout: TitleLayout, font_path, align="left"):
-    """焦点行：填色 + 白内边 + 黑外描边。其余行：填色 + 黑描边。字距按行分开。"""
+def draw_title_block(img, x, y, lines, layout: TitleLayout, font_path, align="left", sticker=False):
+    """默认：填色 + 软投影。legacy 才给焦点行白边、给其余行黑描边。"""
     fonts = [ImageFont.truetype(str(font_path), size) for size in layout.sizes]
     strokes = [line_stroke(size, style.focal) for size, style in zip(layout.sizes, layout.styles)]
     trackings = [glyph_tracking(size, style.track_em) for size, style in zip(layout.sizes, layout.styles)]
@@ -467,18 +486,20 @@ def draw_title_block(img, x, y, lines, layout: TitleLayout, font_path, align="le
     for i, line in enumerate(lines):
         lx = _line_origin(x, align, layout.block_w, layout.widths[i])
         style = layout.styles[i]
-        if style.focal:
+        if sticker and style.focal:
             _draw_tracked(draw, lx, cy, line, fonts[i], INK, strokes[i], INK, trackings[i])
             edge = max(2, layout.sizes[i] // 22)
             _draw_tracked(draw, lx, cy, line, fonts[i], EDGE_RGB, edge, EDGE_RGB, trackings[i])
             _draw_tracked(draw, lx, cy, line, fonts[i], style.fill, 0, style.fill, trackings[i])
-        else:
+        elif sticker:
             _draw_tracked(draw, lx, cy, line, fonts[i], style.fill, strokes[i], INK, trackings[i])
+        else:
+            _draw_tracked(draw, lx, cy, line, fonts[i], style.fill, 0, style.fill, trackings[i])
         cy += layout.sizes[i] + layout.gap
     return layout.block_w, layout.block_h
 
 
-def compose(bg, person_ol, lines, series, font_path, W, H, layout, side, title_color):
+def compose(bg, person_ol, lines, series, font_path, W, H, layout, side, title_color, sticker=False):
     img = cover_fit(bg, W, H)
     margin = int(min(W, H) * 0.05)
     if layout == "landscape":
@@ -520,8 +541,8 @@ def compose(bg, person_ol, lines, series, font_path, W, H, layout, side, title_c
     ty = margin + int(s_size * 1.4)
     if layout == "landscape":
         ty = max(ty, (H - placed.block_h) // 2 - int(s_size * 0.7))
-    draw_label(img, tx0, ty - int(s_size * 1.35), series, s_size, font_path, (*SERIES_RGB, 255))
-    draw_title_block(img, tx0, ty, lines, placed, font_path)
+    draw_label(img, tx0, ty - int(s_size * 1.35), series, s_size, font_path, (*SERIES_RGB, 255), sticker=sticker)
+    draw_title_block(img, tx0, ty, lines, placed, font_path, sticker=sticker)
     thumb_px = size * THUMB_W / W
     return img.convert("RGB"), size, s_size, thumb_px, placed.sizes
 
@@ -535,11 +556,16 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True, help="媒体目录 ~/Movies/running-content/YYYY-MM-DD-slug")
     ap.add_argument("--side", choices=["right", "left"], default="right", help="横版人物在哪侧（默认右，字在左半）")
     ap.add_argument("--font", default=str(DEFAULT_FONT))
-    ap.add_argument("--stroke-frac", type=float, default=0.018, help="白描边宽 / 人像高")
+    ap.add_argument("--stroke-frac", type=float, default=0.0, help="白描边宽 / 人像高。默认 0。旧贴纸边用 --legacy-sticker")
     ap.add_argument(
         "--title-color",
-        default="255,208,48",
-        help="焦点行填色 R,G,B（默认琥珀金）。其余行固定白/暖米。接近纯白时仍用琥珀金。",
+        default="255,252,247",
+        help="焦点行填色 R,G,B（默认纸白）。其余行冷灰。接近纯白时收成纸白。",
+    )
+    ap.add_argument(
+        "--legacy-sticker",
+        action="store_true",
+        help="旧封面：粗白描边 + 琥珀金大字。不是频道默认。",
     )
     ap.add_argument("--prefix", default="", help="出候选时加前缀，如 cover-candidates/b-")
     args = ap.parse_args()
@@ -551,12 +577,17 @@ def main() -> int:
 def _compose(args) -> int:
     out = Path(args.out_dir).expanduser()
     lines = split_title(args.title)
+    sticker = bool(getattr(args, "legacy_sticker", False))
+    if sticker and args.stroke_frac <= 0:
+        args.stroke_frac = 0.018
     color = parse_title_color(args.title_color)
+    if sticker and (_near(color[:3], FOCAL_RGB) or _near(color[:3], (255, 255, 255))):
+        color = (*LEGACY_FOCAL, 255)
     precheck_title(lines, args.font, color)
     work = out / "cover-work"
     work.mkdir(parents=True, exist_ok=True)
     person = load_person(Path(args.person).expanduser(), cache_dir=work)
-    ol = outline(person, args.stroke_frac)
+    ol = finish_person(person, args.stroke_frac)
     ol.save(work / "person-outlined.png")
     bg = Image.open(Path(args.bg).expanduser())
     ok = True
@@ -564,7 +595,7 @@ def _compose(args) -> int:
     dest_dir = media_layout.cover_dest_dir(out, args.prefix)
     for name, W, H, layout in FORMATS:
         img, size, s_size, thumb, sizes = compose(
-            bg, ol, lines, args.series, args.font, W, H, layout, args.side, color
+            bg, ol, lines, args.series, args.font, W, H, layout, args.side, color, sticker=sticker
         )
         dst = dest_dir / f"{args.prefix}{name}"
         dst.parent.mkdir(parents=True, exist_ok=True)

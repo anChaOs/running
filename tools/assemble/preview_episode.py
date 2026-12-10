@@ -871,10 +871,14 @@ def launch_mpv(cmd: list[str]) -> str | None:
     return None
 
 
-def _preview_from_program(args, media_dir: Path) -> int:
-    """按时间表写 mpv EDL。不拼预览成片，不渲 HUD，不重编码，不烧字幕，不修响度。"""
+def _preview_from_program(args, media_dir: Path, *, check_overlays: bool = True) -> int:
+    """按时间表写 mpv EDL。不拼预览成片，不渲 HUD，不重编码，不烧字幕，不修响度。
+
+    句间刀改完后重写清单时，贴图签名可能已经对不上新时长。那时跳过贴图检查，
+    让清单和音频先落到新表。确认导出仍用完整检查拒绝过期贴图。
+    """
     table = edl.load_media(media_dir)
-    problems = edl.validate(table, check_subs_stale=False)
+    problems = edl.validate(table, check_subs_stale=False, check_overlays=check_overlays)
     if problems:
         raise SystemExit("program timeline: " + "; ".join(problems))
     if not table["program"]:

@@ -12,7 +12,7 @@
 机器过门 ≠ 可以写 subs: done：硬失败行仍须人听，用户确认（改好了 / 可以了）后才能写。
 提醒（逐条看，能改就改）：
   晚进 > 0.3s、短于 1s、超过 7 字/秒、单字条、停在「的/一个/了…」且紧接下一条、
-  重叠、\\N 或多行、括号注释
+  重叠、\\N 或多行、括号注释、按字号 80 / 字距 3 会顶出画面（出画）
 另外列出噪声大、识别不可靠的时段，要人耳复听。
 
 用法：
@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subs_core as sc  # noqa: E402
+import txt_to_ass  # noqa: E402
 
 EARLY_OUT = 0.3
 SEVERE_EARLY_OUT = 0.5  # 严重早收：绝对硬门槛，条数必须为 0
@@ -57,7 +58,7 @@ def main() -> int:
     ap.add_argument("--audio", required=True, help="成片 16k 单声道 wav")
     ap.add_argument("--model-dir", default=str(sc.DEFAULT_MODEL_DIR))
     ap.add_argument("--words-cache", help="默认 <wav>.words.json（与 force_align 共用）")
-    ap.add_argument("--prompt", help="专名表，需与 force_align 用的一致才能复用缓存")
+    ap.add_argument("--prompt", help="识别提示，需与 force_align 用的一致才能复用缓存。不传则专名 + talk.md 词表")
     ap.add_argument("--no-guided", action="store_true", help="对不上的条不再短窗重听（更快，核对条数变少）")
     ap.add_argument("--align-report", help="force_align 的报告（默认 <wav>.align.json）；字一致就复用它的短窗重听结果，省时间")
     ap.add_argument("--json", help="把全部结果写成 JSON")
@@ -110,6 +111,8 @@ def main() -> int:
         # 文字 / 切条类提醒
         if "\\N" in c.text or "\n" in c.text:
             add(warn, "多行", c, i)
+        if txt_to_ass.line_overflows(c.text):
+            add(warn, "出画", c, i, "字号 80、字距 3 会顶出画面，只拆不改字，不要改成两行")
         if BRACKETS.search(c.text):
             add(warn, "括号（用户注释就保留，agent 加的才删）", c, i, BRACKETS.search(c.text).group(0))
         if d < 1.0:

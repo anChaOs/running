@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """成片音频 → 字幕初稿（单行短条）。给人改字用，时间只是草稿。
 
-faster-whisper large-v3-turbo 词级时间（专名表当提示，只纠拼写）。
+默认 faster-whisper large-v3-turbo 词级时间（专名 + talk.md 词表只当提示，只纠英文拼写）。
+咬点政策不跟引擎走：不改字、不按字数均分。换模型要三个脚本用同一个 --model-dir。
 切条顺序：停顿第一优先级——>0.75s 必断，≥0.5s 自然断；强标点可断；再确定性合并「数字+单位/概数尾巴」和少量固定搭配。
 繁体统一转简体。不删字、不改写；校正交给人和 p3-subs 的规则。
 
@@ -23,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import log_timeline  # noqa: E402
 import subs_core as sc  # noqa: E402
 import todo_list  # noqa: E402
+import txt_to_ass  # noqa: E402
 
 MIN_DUR = 1.0
 HARD_PAUSE = 0.75  # 词间停顿 > 这个：必断
@@ -167,7 +169,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--audio", required=True, help="asr/YYYY-MM-DD-run-final.wav（16k 单声道）；也可直接给 preview/*-review-preview.edl 或成片 .mp4，自动抽到 asr/")
     ap.add_argument("--txt", required=True, help="episodes/YYYY-MM-DD-slug/subtitles.txt")
-    ap.add_argument("--prompt", help="专名表；不传就读 --txt 同目录 episode.md 的「专名：」一行；--prompt \"\" 不用提示")
+    ap.add_argument("--prompt", help="识别提示。不传则用 episode.md 专名 + talk.md 词表；--prompt \"\" 不用提示。显式传入时不再并 talk.md")
     ap.add_argument("--model-dir", default=str(sc.DEFAULT_MODEL_DIR))
     ap.add_argument("--words-cache")
     ap.add_argument("--force", action="store_true", help="txt 已存在也覆盖（默认拒绝，防止冲掉人手改的字）")
@@ -210,19 +212,29 @@ def _draft(args) -> int:
     for i in range(len(cues) - 1):
         if cues[i].end > cues[i + 1].start - 0.05:
             cues[i].end = max(cues[i].start + 0.3, cues[i + 1].start - 0.05)
-    header = ["# 字幕初稿（单行短条；时间是成片轴，草稿，未对口型）", "# 这一轮只改字。改好后跑 force_align.py 对时间。"]
+    header = [
+        "# 字幕初稿（单行短条；时间是成片轴，草稿，未对口型）",
+        "# 这一轮只改字。太长会出画的条只拆开，不改字，不要改成两行。",
+        "# 改好后跑 force_align.py 对时间。",
+    ]
     txt.parent.mkdir(parents=True, exist_ok=True)
     sc.write_txt(txt, header, cues)
     draft = wav.with_name(f"draft-{wav.stem}.srt")
     sc.write_srt(draft, cues)
     print(f"cues={len(cues)}\n写入 {txt}\n原始初稿 {draft}（不要覆盖）")
+    wide = [c.text for c in cues if txt_to_ass.line_overflows(c.text)]
+    if wide:
+        print(
+            f"出画 {len(wide)} 条（字号 80、字距 3 会顶出画面）。只拆开，不改字，不要改成两行。"
+            f"例如：{wide[0]}"
+        )
     try:
         todo_list.mark(_media_dir_from_audio(Path(args.audio)), "subs", "waiting-review")
     except ValueError as exc:
         print(f"todo not updated: {exc}", file=sys.stderr)
     if term_fixes:
         from collections import Counter
-        print("专名拼写统一（按 episode.md 专名表，只改大小写/空格）：" +
+        print("专名拼写统一（只改大小写/空格，不改用词）：" +
               "；".join(f"{a}→{b}×{n}" for (a, b), n in Counter(term_fixes).most_common()))
     return 0
 

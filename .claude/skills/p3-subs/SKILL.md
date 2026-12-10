@@ -1,6 +1,6 @@
 ---
 name: p3-subs
-description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句）→ 初稿停下等人改字（同时并行跑 HUD 透明层与响度测量）→ force_align → check_subs → 用户确认后出 SRT 并写 plan.md 简介/抖音/标签。用户说字幕、转写、whisper、对口型、改字幕时用。没有审片清单先走 p3-assemble。
+description: 字幕支路：默认 faster-whisper large-v3-turbo 转写（忠于原句；引擎可换，咬点政策不换）→ 初稿停下等人改字（同时并行跑 HUD 透明层与响度测量）→ force_align → check_subs → 用户确认后出 SRT 并写 plan.md 简介/抖音/标签。用户说字幕、转写、whisper、对口型、改字幕时用。没有审片清单先走 p3-assemble。
 ---
 
 # 字幕（忠于原句）
@@ -11,17 +11,18 @@ description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句�
 
 ## 不要做的事
 
-- 不要用 `talk.md` / `script.md` 估时间、改口播用词或写简介
+- 不要用 `talk.md` / `script.md` 估时间、改口播用词或写简介。稿子里的鞋名、赛事、英文名、配速和引号里的短名可以进识别词表，字幕正文仍然跟音频走。拍摄分段名（`open` / `run` / `close`）和「不要说」那一行不进词表
 - 不要换一种表达、压缩口语/口头禅（「完全」「其实」「大概」等），或自己加括号注释；**用户手改加的括号注释必须原样保留**
 - 不要把一段识别起止按字数均分给多条字幕；对不上的交给 `force_align.py` 报出给人听
-- 不要用 tiny / small（只用 `large-v3-turbo`）；不要在这里烧字或修响度
+- 不要用 tiny / base / small / medium。默认 `large-v3-turbo`。要换引擎，三个脚本用同一个 `--model-dir`（一份不小于 large 的 CTranslate2 模型）；词级缓存按引擎和模型文件失效，对不上就重转。不许只改这里的模型名。咬点政策不随引擎变：不改字、不按字数均分、早收有硬门槛、人确认才导出
+- 不要在这里烧字或修响度
 - 不要为了转写去拼 `review-preview.mp4`；没有对得上当前时间表的 wav 就停
 
 ## 前置与依赖
 
-- 需要 `logs/program.json` 和 `YYYY-MM-DD-review-preview.edl`（缺则先 `/p3-assemble`）。对口型前必须冻结时间表（`program_edl.py freeze`，`force_align.py` 也会自动冻）。若冻后改了刀点导致 `subs_stale`，必须用对得上新表的 wav 重跑对齐。
+- 需要 `logs/program.json` 和 `YYYY-MM-DD-review-preview.edl`（缺则先 `/p3-assemble`）。对口型前必须冻结时间表（`program_edl.py freeze`，`force_align.py` 也会自动冻）。句间刀要留哪段，在这次冻结之前改 `logs/pause-cuts.txt` 再 `--apply-cuts`；用户没提就不要停下来问。还没有字幕初稿时，改刀不会挡住这次冻结。有初稿且刀真的变了，会标字幕过期；已经过期的，空跑也不会清掉。审片清单已经在的话，这条命令会重写清单并重抽音频，贴图签名过期也不中断。过期贴图要重贴，确认导出仍会拒绝。冻完再跑会直接停。若已经 `subs_stale`，必须用对得上新表的 wav 重跑对齐。
 - 首次依赖：`.venv/bin/pip install -r tools/subs/requirements.txt`（模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
-- **先在 `episode.md` 填好 `专名：`**（顿号分隔），脚本会自动读作识别提示；不要拿它改用词。
+- **先在 `episode.md` 填好 `专名：`**（顿号分隔）。不传 `--prompt` 时，脚本再从同目录 `talk.md` 补英文名、配速、公里和引号短名，拼进同一份提示。拍摄分段名和「不要说」那一行不进。三个脚本因此共用同一个词级缓存。显式 `--prompt` 不再并 `talk.md`。词表只纠英文拼写，不改中文用词，也不估时间。
 
 ## 阶段一：转写、校正与初稿停门
 

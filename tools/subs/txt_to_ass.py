@@ -41,6 +41,40 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 HEADER = _header()
 
+# Style 行里的左右边距。规格文件只锁底边距，左右仍是这条烧字样式的一部分。
+MARGIN_L = 80
+MARGIN_R = 80
+
+
+def glyph_em(ch: str) -> float:
+    """粗体中文按全角估，ASCII 按半宽估。用来判断会不会顶出画面，不是排版引擎。"""
+    if ch == " ":
+        return 0.33
+    if ord(ch) < 128:
+        return 0.55
+    return 1.0
+
+
+def line_width_px(text: str, font_size: int, spacing: int) -> float:
+    body = text.replace("\\N", "")
+    if not body:
+        return 0.0
+    width = sum(glyph_em(ch) * font_size for ch in body)
+    width += spacing * (len(body) - 1)
+    return width
+
+
+def line_overflows(text: str) -> bool:
+    """默认字号 80、字距 3 下，单行会不会顶出左右安全边。规格本身不改。"""
+    spec = FINAL_SPEC
+    avail = spec.timeline.width - MARGIN_L - MARGIN_R
+    parts = text.replace("\\N", "\n").split("\n")
+    return any(
+        line_width_px(part, spec.subtitle.font_size, spec.subtitle.spacing) > avail
+        for part in parts
+        if part
+    )
+
 
 def escape_ass_text(text: str) -> str:
     return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
