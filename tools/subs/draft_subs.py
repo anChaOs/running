@@ -29,16 +29,13 @@ MIN_DUR = 1.0
 HARD_PAUSE = 0.75  # 词间停顿 > 这个：必断
 NATURAL = 0.50      # 词间停顿 ≥ 这个且前面已够 MIN_SIDE 字：直接断（停顿第一优先级）
 MIN_SIDE = 4        # 自然停顿切断时左侧至少留的字数
-PAUSE_MARK_MIN = 0.25  # 停顿流里标注 [0.xx s] 的最小间隔
-LOW_PROB_MARK = 0.60   # 停顿流里标 {词?0.xx} 的置信度阈值
-PARA_BREAK_GAP = 1.50  # 停顿流里另起一段的静音阈值
-PARA_MAX_DUR = 25.0    # 停顿流单段最长约多少秒后遇到停顿换行
+PAUSE_MARK_MIN = 0.25             # 停顿流里标注 [0.xx s] 的最小间隔
+LOW_PROB_MARK = sc.LOW_PROB_DEFAULT  # 停顿流里标 {词?0.xx} 的置信度阈值
+PARA_BREAK_GAP = 1.50             # 停顿流里另起一段的静音阈值
+PARA_MAX_DUR = 25.0               # 停顿流单段最长约多少秒后遇到停顿换行
 STRONG = re.compile(r"[。！？!?…]$")
 PUNCT_ONLY = re.compile(r"^[，,。.！？!?、；;：:…\-—]+$")
-# 数字后的单位 / 概数尾巴：不要拆到下一行（芝马期实踩：18-19|度了、2055|几）
-UNIT_TAIL_HEAD = re.compile(
-    r"^(度了|度|几|公里|千米|公斤|千克|米|分|秒|%|％|℃|°c|左右|多|来|倍)"
-)
+UNIT_TAIL_HEAD = sc.UNIT_TAIL_HEAD
 # 极少数固定搭配：上一 cue 收尾 + 下一 cue 起头 应并（保守，宁少勿滥）
 COLLOC_PAIRS = (
     ("精神", "图腾"),
@@ -134,13 +131,8 @@ def split_words(words) -> list[list]:
     return merge_cut_fixes(cues)
 
 
-def _ends_with_number(text: str) -> bool:
-    t = re.sub(r"[，,。！？!?、；;：:\s…]+$", "", sc.to_simplified(text).strip())
-    return bool(re.search(r"\d$", t))
-
-
-def _starts_with_unit_tail(text: str) -> bool:
-    return bool(UNIT_TAIL_HEAD.match(sc.norm(text)))
+_ends_with_number = sc.ends_with_number
+_starts_with_unit_tail = sc.starts_with_unit_tail
 
 
 def _colloc_join(a: str, b: str) -> bool:
@@ -202,7 +194,7 @@ def format_pause_stream(tokens: list[sc.Word]) -> str:
         return "\n".join(header)
     paras: list[str] = []
     buf: list[str] = []
-    para_start = tokens[0].s
+    para_start = 0.0
     prev: sc.Word | None = None
 
     def flush():
@@ -214,6 +206,8 @@ def format_pause_stream(tokens: list[sc.Word]) -> str:
         t = clean_word(tok.w)
         if not t:
             continue
+        if prev is None:
+            para_start = tok.s
         gap = (tok.s - prev.e) if prev is not None else 0.0
         if prev is not None and (
             gap >= PARA_BREAK_GAP or (tok.s - para_start >= PARA_MAX_DUR and gap >= 0.35)

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -86,10 +87,11 @@ def test_pinyin_lock_warns_filler_delete_only():
 
 
 def test_near_homophone_allowed():
-    draft = [C(0.0, 2.0, "今天心律很稳")]
-    edited = [C(0.0, 2.0, "今天心率很稳")]
+    # 真实近音：平翘舌（思→师）、前后鼻音（星→心）、n/l（蓝→南）
+    draft = [C(0.0, 2.0, "今天思星蓝状态很好")]
+    edited = [C(0.0, 2.0, "今天师心南状态很好")]
     edits = rs.check_pinyin_lock(draft, edited)
-    assert len(edits) == 1 and edits[0].severity == "allow", edits
+    assert len(edits) == 1 and edits[0].severity == "allow" and edits[0].reason == "近音纠错", edits
 
 
 def test_low_prob_and_hygiene_report():
@@ -102,18 +104,49 @@ def test_low_prob_and_hygiene_report():
         C(0.0, 1.6, "今天配速还可以"),
         C(1.8, 3.0, "这是一个超过十六个字的非常非常长的单行字幕测试"),
         C(3.1, 4.0, "大概跑了18"),
-        C(4.1, 5.0, "公里左右"),
+        C(4.1, 5.0, "公里左右，"),
     ]
     low_rows = rs.find_low_prob_cues(edited, words, low_prob=0.60)
     assert len(low_rows) == 1 and "配速(0.42)" in low_rows[0]["detail"], low_rows
+    # 低置信行时间戳应指向词级起点（0.50）而非整行起点（0.00）
+    assert abs(low_rows[0]["start"] - 0.5) < 0.01, low_rows
 
     hyg = rs.check_split_hygiene(edited, max_chars=16)
     kinds = {r["kind"] for r in hyg}
     assert "偏长行" in kinds, hyg
     assert "数字单位拆开" in kinds, hyg
+    assert "残留标点" in kinds, hyg
 
     rep = rs.render_report("subtitles.txt", len(edited), [], low_rows, hyg)
     assert "护栏通过" in rep and "配速(0.42)" in rep, rep
+
+
+def test_split_reuse_timestamp_uses_word_pause():
+    # 阶段一拆出的两行沿用同一时间戳，但词间实际有 0.50s 停顿 → 不应误报「词组拆开」
+    words = [
+        W(0.0, 0.8, "今天"),
+        W(0.8, 1.6, "跑完了"),
+        W(2.1, 2.8, "明天"),
+        W(2.8, 3.5, "休息"),
+    ]
+    edited = [
+        C(0.0, 3.5, "今天跑完了"),
+        C(0.0, 3.5, "明天休息"),
+    ]
+    hyg = rs.check_split_hygiene(edited, words=words)
+    assert not any(r["kind"] == "词组拆开" for r in hyg), hyg
+
+    # 词间紧贴（0.05s）且收尾挂在「的」→ 必须报「词组拆开」
+    tight_words = [
+        W(0.0, 0.8, "今天的"),
+        W(0.85, 1.6, "训练"),
+    ]
+    tight_edited = [
+        C(0.0, 1.6, "今天的"),
+        C(0.0, 1.6, "训练"),
+    ]
+    hyg_tight = rs.check_split_hygiene(tight_edited, words=tight_words)
+    assert any(r["kind"] == "词组拆开" for r in hyg_tight), hyg_tight
 
 
 def test_polyphone_and_decimal_number_allowed():
@@ -132,39 +165,86 @@ def test_polyphone_and_decimal_number_allowed():
     assert "同音纠错" in reasons and "数字格式" in reasons, edits
 
 
-def test_report_escapes_pipe():
-    rep = rs.render_report("subtitles.txt", 1, [], [], [{"kind": "偏长行", "i": 1, "start": 0.0, "text": "A|B测试", "detail": "x|y"}])
+def test_number_equiv_percent_oral_pace_and_decimal_guard():
+    # 合法数字格式等价：百分比、全角％、口语省尾单位、万、配速冒号
+    good_pairs = [
+        ("心率控制在百分之八十", "心率控制在80%"),
+        ("心率控制在百分之八十", "心率控制在80％"),
+        ("今天心率一百五", "今天心率150"),
+        ("跑了一万米", "跑了10000米"),
+        ("配速四分三十", "配速4:30"),
+        ("配速五分零五", "配速5:05"),
+    ]
+    for a, b in good_pairs:
+        edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)])
+        assert edits and all(e.severity == "allow" and e.reason == "数字格式" for e in edits), (a, b, edits)
+
+    # 非法数字误改必须拦截：口语一百五误写成 105、丢小数点
+    bad_pairs = [
+        ("今天心率一百五", "今天心率105"),
+        ("跑了一点五公里", "跑了15公里"),
+        ("跑了15.98公里", "跑了1598公里"),
+    ]
+    for a, b in bad_pairs:
+        edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)])
+        assert any(e.severity == "block" for e in edits), (a, b, edits)
+
+
+def test_report_escapes_pipe_and_marks_truncation():
+    blocked = [
+        rs.EditItem("replace", "甲", "乙", i, float(i), "甲|乙", "疑似润色/非同音改写", "block")
+        for i in range(1, 5)
+    ]
+    warned = [
+        rs.EditItem("delete", "呃", "", i, float(i), "测试", "删语气词（需确认）", "warn")
+        for i in range(1, 5)
+    ]
+    rep = rs.render_report(
+        "subtitles.txt",
+        4,
+        blocked + warned,
+        [],
+        [{"kind": "偏长行", "i": 1, "start": 0.0, "text": "A|B测试", "detail": "x|y"}],
+        max_rows=2,
+    )
     assert "A\\|B测试" in rep and "x\\|y" in rep, rep
+    assert "另有 2 处" in rep, rep
+    assert rep.count("另有 2 处") == 2, rep
 
 
 def test_glossary_anchor_blocks_synonym_polishing_and_allows_proper_nouns():
     glossary = rs.load_glossary(rs.DEFAULT_GLOSSARY)
-    # 1. 非同音润色即使命中词库也必须拦截（重点→核心、腿紧→抽筋、吃东西→补给）
-    bad_draft = [
-        C(0.0, 2.0, "今天的重点是稳住"),
-        C(2.2, 4.0, "跑完觉得有点腿紧"),
-        C(4.2, 6.0, "半程记得吃东西"),
+    # 1. 非同音润色与意译缩写即使命中词库也必须拦截
+    bad_pairs = [
+        ("今天的重点是稳住", "今天的核心是稳住"),
+        ("跑完觉得有点腿紧", "跑完觉得有点抽筋"),
+        ("半程记得吃东西", "半程记得补给"),
+        ("今天跑一个慢长跑", "今天跑一个轻松跑"),
+        ("赛前休息很重要", "赛前减量很重要"),
+        ("普通鞋穿起来还行", "碳板鞋穿起来还行"),
+        ("测一下最小心率", "测一下最大心率"),
+        ("这周打算减跑量", "这周打算堆跑量"),
+        ("打破了个人最好成绩", "打破了PB"),
+        ("周日跑一个长距离慢跑", "周日跑一个LSD"),
+        ("我买了个佳明表", "我买了个Garmin表"),
+        ("测一下最大摄氧量", "测一下VO2max"),
     ]
-    bad_edited = [
-        C(0.0, 2.0, "今天的核心是稳住"),
-        C(2.2, 4.0, "跑完觉得有点抽筋"),
-        C(4.2, 6.0, "半程记得补给"),
-    ]
-    bad_edits = rs.check_pinyin_lock(bad_draft, bad_edited, glossary=glossary)
-    blocked = [e for e in bad_edits if e.severity == "block"]
-    assert len(blocked) == 3, bad_edits
+    for a, b in bad_pairs:
+        edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)], glossary=glossary)
+        assert any(e.severity == "block" for e in edits), (a, b, edits)
 
-    # 2. 生僻多字专名纠错（卡进树→髂胫束）与英文专名（阔罗斯→COROS）放行
-    good_draft = [
-        C(0.0, 2.0, "感觉有点卡进树不适"),
-        C(2.2, 4.0, "手表用的阔罗斯"),
+    # 2. 生僻多字专名纠错与音译/拼写英文专名放行
+    good_pairs = [
+        ("感觉有点卡进树不适", "感觉有点髂胫束不适"),
+        ("穿了一双亚克士", "穿了一双亚瑟士"),
+        ("今天练法特拉克", "今天练法特莱克"),
+        ("手表用的阔罗斯", "手表用的COROS"),
+        ("今天刷了皮比", "今天刷了PB"),
+        ("手表用的garman", "手表用的Garmin"),
     ]
-    good_edited = [
-        C(0.0, 2.0, "感觉有点髂胫束不适"),
-        C(2.2, 4.0, "手表用的COROS"),
-    ]
-    good_edits = rs.check_pinyin_lock(good_draft, good_edited, glossary=glossary)
-    assert all(e.severity == "allow" for e in good_edits) and len(good_edits) == 2, good_edits
+    for a, b in good_pairs:
+        edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)], glossary=glossary)
+        assert edits and all(e.severity == "allow" for e in edits), (a, b, edits)
 
 
 def test_load_glossary_merges_episode_terms():
@@ -173,6 +253,27 @@ def test_load_glossary_merges_episode_terms():
         (p / "episode.md").write_text("专名：吞噬星空、邪气凛然\n", encoding="utf-8")
         g = rs.load_glossary(rs.DEFAULT_GLOSSARY, near_txt=p / "subtitles.txt")
         assert "配速" in g and "吞噬星空" in g and "邪气凛然" in g
+
+
+def test_cli_missing_explicit_words_fails():
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        draft = p / "draft-demo.srt"
+        txt = p / "subtitles.txt"
+        sc.write_srt(draft, [C(0.0, 2.0, "今天跑了三公里")])
+        sc.write_txt(txt, [], [C(0.0, 2.0, "今天跑了3公里")])
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).resolve().parent / "refine_subs.py"),
+                "--draft", str(draft),
+                "--txt", str(txt),
+                "--words", str(p / "nonexistent.words.json"),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0 and "找不到 --words" in res.stderr, (res.returncode, res.stdout, res.stderr)
 
 
 def main() -> int:

@@ -42,9 +42,9 @@ MAX_UNCOVERED_PCT = 1.0
 LATE_IN = 0.3
 MAX_CPS = 7.0
 END_EXTEND = 0.3
-HANG_END = ("的", "一个", "一些", "了", "就", "比较", "和", "跟", "在", "把", "被", "给", "对", "很", "非常", "这个", "那个", "是")
-HANG_HEAD = ("的", "了", "里", "中的", "们", "着", "过")
-BRACKETS = re.compile(r"[（(【\[].*?[）)】\]]")
+HANG_END = sc.HANG_END
+HANG_HEAD = sc.HANG_HEAD
+BRACKETS = sc.BRACKETS
 
 
 def speech_overlap(a: float, b: float, vad) -> float:

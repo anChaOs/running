@@ -32,24 +32,25 @@ description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句�
      --txt episodes/YYYY-MM-DD-slug/subtitles.txt
    ```
    产物唯一源稿：`episodes/YYYY-MM-DD-slug/subtitles.txt`（单行格式 `0:00:00.00–0:00:02.44  正文`，横屏底栏有 HUD 严禁两行），同时在 `asr/` 生成带停顿秒数与低置信标记的 `*.pause.txt`。跑完核对 `logs/todo.md`（`subs: waiting-review`）。
-2. **Agent 语义断行 + 极简纠错（参考停顿流与词库）**：
-   - 读取 `asr/YYYY-MM-DD-run-final.pause.txt`、`tools/subs/running_glossary.txt`、该期 `episode.md` 的 `专名：` 以及 [split-checklist.md](references/split-checklist.md)。
-   - 对 `subtitles.txt` 做一轮语义断行（结合 `[0.xx s]` 停顿与短语边界，单行建议 ≤16 字适配字号 80 的 HUD 底栏，只断开不改字；**拆出的新行暂沿用原行时间戳前缀**，阶段二 `force_align.py` 会统一重写时间）与极简纠错（重点扫 `{词?0.xx}` 低置信词：只修明显听错的同音错字、专名/跑步术语、配速/心率数字格式、繁体残形、的/得/地、在/再、做/作；绝不润色、不删口语、不加括号注释）。
-3. **拼音锁护栏校验 + 审校聚焦报告（必跑）**：
-   ```bash
-   .venv/bin/python tools/subs/refine_subs.py \
-     --draft ~/Movies/running-content/YYYY-MM-DD-slug/asr/draft-YYYY-MM-DD-run-final.srt \
-     --txt episodes/YYYY-MM-DD-slug/subtitles.txt
-   ```
-   若退出码为 1（护栏拦截到疑似润色或增删字），先回滚非同音改写/补回漏字再重跑直到通过（退出码 0）。
-4. **立刻停门 + 并行准备**：写完 `subtitles.txt` 并过护栏后立刻停（`assets.md` 写 `subs: waiting-review`），**不要对口型、不要写简介、不要自动打开编辑器或播放器**。同时**立刻并行启动**冻结后的 HUD 透明层与响度测量，别等字幕校验：
+   **立刻后台并行启动**冻结后的 HUD 透明层与响度测量（此时 Whisper 已释放 CPU，与下面的 Agent 断行纠错重叠跑，别等到交稿后再启动）：
    ```bash
    .venv/bin/python tools/hud/render_running_hud.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug --prep-alpha -j 6
    .venv/bin/python tools/assemble/final_export.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug --measure-only
    ```
-   跑完核对 `logs/todo.md`（`hud-render: done`、`loudness-measure: done`，`subs` 仍为 `waiting-review`）。把 `refine_subs.py` 的审校聚焦报告（已放行纠错 / 低置信行 / 偏长行）附给用户，并发：
+2. **Agent 语义断行 + 极简纠错（参考停顿流与词库）**：
+   - 读取 `asr/YYYY-MM-DD-run-final.pause.txt`、`tools/subs/running_glossary.txt`、该期 `episode.md` 的 `专名：` 以及 [split-checklist.md](references/split-checklist.md)。
+   - 对 `subtitles.txt` 做一轮语义断行（结合 `[0.xx s]` 停顿与短语边界，单行建议 ≤16 字适配字号 80 的 HUD 底栏，只断开不改字，**不要把停顿流里的中文标点 `，。！？` 带进 `subtitles.txt`**；**拆出的新行暂沿用原行时间戳前缀**，阶段二 `force_align.py` 会统一重写时间）与极简纠错（重点扫 `{词?0.xx}` 低置信词：只修明显听错的同音错字、专名/跑步术语、配速/心率/百分比数字格式、繁体残形、的/得/地、在/再、做/作；绝不润色、不删口语、不加括号注释）。
+3. **拼音锁护栏校验 + 审校聚焦报告（必跑）**：
+   ```bash
+   .venv/bin/python tools/subs/refine_subs.py \
+     --draft ~/Movies/running-content/YYYY-MM-DD-slug/asr/draft-YYYY-MM-DD-run-final.srt \
+     --txt episodes/YYYY-MM-DD-slug/subtitles.txt \
+     --report ~/Movies/running-content/YYYY-MM-DD-slug/asr/review-focus.md
+   ```
+   若退出码为 1（护栏拦截到疑似润色或增删字），先回滚非同音改写/补回漏字再重跑直到通过（退出码 0）。
+4. **立刻停门交稿**：写完 `subtitles.txt` 并过护栏后立刻停（`assets.md` 写 `subs: waiting-review`），**不要对口型、不要写简介、不要自动打开编辑器或播放器**。等并行任务收尾后核对 `logs/todo.md`（`hud-render: done`、`loudness-measure: done`，`subs` 仍为 `waiting-review`）。把 `refine_subs.py` 的审校聚焦报告摘要（条数较少时直接附表，较长时附摘要并指向 `asr/review-focus.md`）发给用户，并附：
    > 切条与同音纠错已过拼音锁护栏，上面列出了本次改动和低置信词位置（可优先只核对这些高亮行）。这一轮改错字和换行即可，优先动 `episodes/YYYY-MM-DD-slug/subtitles.txt`，时间先别动。要不要打开这份 txt 和审片预览？改好了直接发：
    >
    > `改好了`

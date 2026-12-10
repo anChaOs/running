@@ -27,14 +27,31 @@ import subs_core as sc  # noqa: E402
 
 DEFAULT_GLOSSARY = Path(__file__).resolve().parent / "running_glossary.txt"
 DEFAULT_MAX_CHARS = 16
-DEFAULT_LOW_PROB = 0.60
-BRACKETS = re.compile(r"[（(【\[].*?[）)】\]]")
-HANG_END = ("的", "一个", "一些", "了", "就", "比较", "和", "跟", "在", "把", "被", "给", "对", "很", "非常", "这个", "那个", "是")
-HANG_HEAD = ("的", "了", "里", "中的", "们", "着", "过")
+DEFAULT_LOW_PROB = sc.LOW_PROB_DEFAULT
+BRACKETS = sc.BRACKETS
+HANG_END = sc.HANG_END
+HANG_HEAD = sc.HANG_HEAD
 
 _CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNIT = {"十": 10, "百": 100, "千": 1000}
-_CN_NUM_RUN = re.compile(r"[零〇一二两三四五六七八九十百千点]+")
+_CN_NUM_RUN = re.compile(r"[零〇一二两三四五六七八九十百千万点]+")
+_PCT_CN = re.compile(r"百分之([零〇一二两三四五六七八九十百千万点\d.]+)")
+_PACE_COLON_FMT = re.compile(r"(\d+):(\d{2})(?!\d)")
+
+_KEEP_DOT = "\x00"
+_KEEP_COLON = "\x01"
+_DEC_DOT = re.compile(r"(?<=\d)\.(?=\d)")
+_PACE_COLON = re.compile(r"(?<=\d)[:：](?=\d)")
+_INITIALS = ("zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w")
+
+
+def _lock_norm(text: str) -> str:
+    """拼音锁专用归一：去标点空格转简体小写，但保留数字间小数点与配速冒号，并统一全角％→%。"""
+    t = sc.to_simplified(text).replace("％", "%")
+    t = _DEC_DOT.sub(_KEEP_DOT, t)
+    t = _PACE_COLON.sub(_KEEP_COLON, t)
+    t = sc.PUNCT.sub("", t).lower()
+    return t.replace(_KEEP_DOT, ".").replace(_KEEP_COLON, ":")
 
 
 def load_glossary(glossary_path: Path | None, near_txt: Path | None = None, extra_prompt: str | None = None) -> set[str]:
@@ -45,49 +62,105 @@ def load_glossary(glossary_path: Path | None, near_txt: Path | None = None, extr
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            n = sc.norm(line)
+            n = _lock_norm(line)
             if n:
                 terms.add(n)
     prompt = sc.resolve_prompt(extra_prompt, near_txt) if near_txt else (extra_prompt or None)
     if prompt:
         for t in re.split(r"[、,，;；]", prompt):
-            n = sc.norm(t.strip())
+            n = _lock_norm(t.strip())
             if n:
                 terms.add(n)
     return terms
 
 
+def _parse_under_wan(run: str) -> int | None:
+    """解析 10000 以内带十/百/千单位的中文整数，兼容口语省尾单位（一百五→150、一千二→1200）。"""
+    total = 0
+    num = 0
+    has_num = False
+    last_unit = 0
+    saw_zero = False
+    for ch in run:
+        if ch in _CN_DIGIT:
+            d = _CN_DIGIT[ch]
+            if d == 0:
+                saw_zero = True
+                num = 0
+                has_num = False
+            else:
+                num = d
+                has_num = True
+        elif ch in _CN_UNIT:
+            unit = _CN_UNIT[ch]
+            if not has_num and unit == 10 and total == 0:
+                num = 1
+            elif not has_num:
+                return None
+            total += num * unit
+            last_unit = unit
+            num = 0
+            has_num = False
+            saw_zero = False
+        else:
+            return None
+    if has_num:
+        if last_unit >= 100 and not saw_zero:
+            total += num * (last_unit // 10)
+        else:
+            total += num
+    return total
+
+
+def _cn_int_to_digits(run: str) -> str:
+    if not run:
+        return run
+    if not any(c in "十百千万" for c in run):
+        # 逐位报数（如「一四三」「二零二六」「三四」「零五」）
+        return "".join(str(_CN_DIGIT[c]) for c in run) if all(c in _CN_DIGIT for c in run) else run
+    if "万" in run:
+        parts = run.split("万", 1)
+        if not parts[0] or "万" in parts[1]:
+            return run
+        left_s = _cn_int_to_digits(parts[0])
+        if not left_s.isdigit():
+            return run
+        left_val = int(left_s)
+        right = parts[1]
+        if not right:
+            return str(left_val * 10000)
+        if len(right) == 1 and right in _CN_DIGIT and _CN_DIGIT[right] != 0:
+            # 「三万五」= 35000
+            return str(left_val * 10000 + _CN_DIGIT[right] * 1000)
+        if not any(c in _CN_UNIT for c in right):
+            # 「一万零五」→ 10005
+            if right[0] in ("零", "〇") and len(right) == 2 and right[1] in _CN_DIGIT:
+                return str(left_val * 10000 + _CN_DIGIT[right[1]])
+            return run
+        right_val = _parse_under_wan(right)
+        return str(left_val * 10000 + right_val) if right_val is not None else run
+    val = _parse_under_wan(run)
+    return str(val) if val is not None else run
+
+
 def _cn_run_to_digits(run: str) -> str:
-    """把常见口语中文数字转成阿拉伯数字串，用于判断「三公里↔3公里」「十五点九八↔15.98」等价。"""
+    """把常见口语中文数字转成阿拉伯数字串，用于判断「三公里↔3公里」「十五点九八↔15.98」「一百五↔150」等价。"""
     if "点" in run:
         parts = run.split("点", 1)
         if not parts[0] or not parts[1] or not all(c in _CN_DIGIT for c in parts[1]):
             return run
-        left = _cn_run_to_digits(parts[0])
+        left = _cn_int_to_digits(parts[0])
         right = "".join(str(_CN_DIGIT[c]) for c in parts[1])
-        # sc.norm() 会去掉小数点 '.'，这里直接拼接以对齐 norm 后的阿拉伯小数
-        return f"{left}{right}" if left.isdigit() else run
-    # 逐位报数（如「一四三」「二零二六」）
-    if not any(c in _CN_UNIT for c in run):
-        return "".join(str(_CN_DIGIT[c]) for c in run)
-    total = 0
-    num = 0
-    for ch in run:
-        if ch in _CN_DIGIT:
-            num = _CN_DIGIT[ch]
-        elif ch in _CN_UNIT:
-            unit = _CN_UNIT[ch]
-            if num == 0 and unit == 10:
-                num = 1
-            total += num * unit
-            num = 0
-    total += num
-    return str(total)
+        return f"{left}.{right}" if left.isdigit() else run
+    return _cn_int_to_digits(run)
 
 
 def _normalize_numbers(text: str) -> str:
-    t = sc.norm(text).replace("百分之", "%").replace(".", "")
-    return _CN_NUM_RUN.sub(lambda m: _cn_run_to_digits(m.group(0)), t)
+    t = _lock_norm(text)
+    t = _PCT_CN.sub(r"\1%", t)
+    t = _CN_NUM_RUN.sub(lambda m: _cn_run_to_digits(m.group(0)), t)
+    t = _PACE_COLON_FMT.sub(r"\1分\2", t)
+    return t
 
 
 def is_number_equiv(old: str, new: str) -> bool:
@@ -124,6 +197,25 @@ def _fuzzy_pinyin(py: str) -> str:
     return s
 
 
+def _split_initial_final(py: str) -> tuple[str, str]:
+    s = _fuzzy_pinyin(py)
+    for ini in _INITIALS:
+        if s.startswith(ini):
+            return ini, s[len(ini):]
+    return "", s
+
+
+def _loose_pinyin_near(a_set: set[str], b_set: set[str]) -> bool:
+    """宽松单字音近：归一后声母相同或韵母相同（仅用于 ≥3 字词库词内部单字修正）。"""
+    for a in a_set:
+        ia, fa = _split_initial_final(a)
+        for b in b_set:
+            ib, fb = _split_initial_final(b)
+            if (ia and ia == ib) or (fa and fa == fb):
+                return True
+    return False
+
+
 def _has_cjk(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text))
 
@@ -134,7 +226,7 @@ def _matched_glossary_terms(new_seg: str, edited_norm: str, j1: int, j2: int, gl
     hits: list[str] = []
     if new_seg in glossary:
         hits.append(new_seg)
-    # 检查修改片段是否落在一个命中的词库词内部（如「亚色士→亚瑟士」的 diff 只有单字「色→瑟」）
+    # 检查修改片段是否落在一个命中的词库词内部（如「亚克士→亚瑟士」的 diff 只有单字「克→瑟」）
     win_lo = max(0, j1 - 6)
     win_hi = min(len(edited_norm), j2 + 6)
     window = edited_norm[win_lo:win_hi]
@@ -164,17 +256,25 @@ def _allow_cjk_glossary_fix(
     j2: int,
     glossary: set[str],
 ) -> bool:
-    """方案 A 词库兜底：防止借普通词（核心/补给/抽筋）润色逃逸，同时放行生僻专名纠错。"""
+    """方案 A 词库兜底：防止借普通词（核心/轻松跑/碳板鞋）润色逃逸，同时放行生僻专名纠错。"""
     if abs(len(old_seg) - len(new_seg)) > 1:
         return False
     terms = _matched_glossary_terms(new_seg, edited_norm, j1, j2, glossary)
     if not terms:
         return False
-    # 1. 命中含英文/数字的专名（如 COROS/VO2max/PB）直接放行
-    if any(re.search(r"[A-Za-z0-9]", t) for t in terms):
+    # 1. 命中含英文/数字的专名（如混合改写里的 COROS/VO2max），仍需避免中文词库词被直接意译
+    if any(re.search(r"[A-Za-z0-9]", t) for t in terms) and old_seg not in glossary:
         return True
-    # 2. 3 字及以上多字专名，且其余字已在初稿中原样对上（如「亚色士→亚瑟士」）
-    if any(len(t) >= 3 and len(t) > len(new_seg) for t in terms):
+    # 2. ≥3 字多字词库词内部仅改动 1 个字（其余 ≥2 字原样对上），且该字宽松音近（如「亚克士→亚瑟士」「法特拉克→法特莱克」）
+    #    拦截「慢长跑→轻松跑」「赛前休息→赛前减量」「最小心率→最大心率」「减跑量→堆跑量」
+    if (
+        len(old_seg) == 1
+        and len(new_seg) == 1
+        and len(py_old) == 1
+        and len(py_new) == 1
+        and any(len(t) >= 3 for t in terms)
+        and _loose_pinyin_near(py_old[0], py_new[0])
+    ):
         return True
     # 3. 整体替换的纯中文专名：至少有 ≥2 个字且过半位置近音命中（如「卡进树→髂胫束」2/3 命中，拦截「重点→核心」「腿紧→抽筋」）
     n_pair = min(len(py_old), len(py_new))
@@ -183,6 +283,29 @@ def _allow_cjk_glossary_fix(
         if {_fuzzy_pinyin(x) for x in a} & {_fuzzy_pinyin(y) for y in b}
     )
     return fuzzy_hits >= max(2, (n_pair + 1) // 2)
+
+
+def _allow_non_cjk_glossary_fix(
+    old_seg: str,
+    new_seg: str,
+    edited_norm: str,
+    j1: int,
+    j2: int,
+    glossary: set[str],
+) -> bool:
+    """非全中文替换的词库兜底：放行音译→英文专名（阔罗斯→COROS）和英文拼写修复，拦截意译缩写（个人最好成绩→PB、佳明→Garmin）。"""
+    terms = _matched_glossary_terms(new_seg, edited_norm, j1, j2, glossary)
+    ascii_terms = [t for t in terms if re.search(r"[A-Za-z0-9]", t)]
+    if not ascii_terms:
+        return False
+    if _has_cjk(old_seg):
+        if old_seg in glossary:
+            return False
+        term_len = max(len(t) for t in ascii_terms)
+        if term_len <= 3:
+            return len(old_seg) <= term_len + 1
+        return len(old_seg) <= min(term_len, 5)
+    return abs(len(old_seg) - len(new_seg)) <= 3 and len(old_seg) <= max(len(new_seg) * 2, 4)
 
 
 @dataclass
@@ -204,11 +327,11 @@ def check_pinyin_lock(
 ) -> list[EditItem]:
     """对比初稿与改稿的去空格文本，用拼音锁分类每一处改动。"""
     glossary = glossary or set()
-    draft_norm = "".join(sc.norm(c.text) for c in draft_cues)
+    draft_norm = "".join(_lock_norm(c.text) for c in draft_cues)
     edited_chars: list[str] = []
     owner: list[int] = []
     for idx, c in enumerate(edited_cues):
-        for ch in sc.norm(c.text):
+        for ch in _lock_norm(c.text):
             edited_chars.append(ch)
             owner.append(idx)
     edited_norm = "".join(edited_chars)
@@ -253,7 +376,7 @@ def check_pinyin_lock(
                     reason, sev = "专名/词库纠错", "allow"
                 else:
                     reason, sev = "疑似润色/非同音改写", "block"
-            elif _matched_glossary_terms(new_seg, edited_norm, j1, j2, glossary):
+            elif _allow_non_cjk_glossary_fix(old_seg, new_seg, edited_norm, j1, j2, glossary):
                 reason, sev = "专名/词库纠错", "allow"
             else:
                 reason, sev = "疑似润色/非同音改写", "block"
@@ -266,23 +389,35 @@ def find_low_prob_cues(
     edited_cues: list[sc.Cue],
     words: list[sc.Word],
     low_prob: float = DEFAULT_LOW_PROB,
+    *,
+    _asr: list[sc.AsrChar] | None = None,
+    _spans: list[sc.Span] | None = None,
 ) -> list[dict]:
     """把 words.json 里的低置信度词映射回改后的每一条字幕。"""
     if not words or not edited_cues:
         return []
-    asr = sc.words_to_chars(words)
-    spans = sc.align_chars([c.text for c in edited_cues], asr)
+    asr = _asr if _asr is not None else sc.words_to_chars(words)
+    spans = _spans if _spans is not None else sc.align_chars([c.text for c in edited_cues], asr)
     rows: list[dict] = []
     for i, (c, sp) in enumerate(zip(edited_cues, spans), 1):
         if not sp.asr_idx:
             continue
+        # 锚定区间紧凑时补扫首尾锚点间的孤立单字，避免单字低置信词夹在改字中间被跳过
+        lo_k, hi_k = sp.asr_idx[0], sp.asr_idx[-1]
+        if hi_k - lo_k <= len(sc.norm(c.text)) + 4:
+            scan_idx = range(lo_k, hi_k + 1)
+        else:
+            scan_idx = sp.asr_idx
         low_runs: list[str] = []
         run_chars: list[str] = []
         run_min = 1.0
+        first_low_s: float | None = None
         prev_k = -2
-        for k in sp.asr_idx:
+        for k in scan_idx:
             ch = asr[k]
             if ch.p < low_prob:
+                if first_low_s is None:
+                    first_low_s = ch.s
                 if k == prev_k + 1:
                     run_chars.append(ch.ch)
                     run_min = min(run_min, ch.p)
@@ -303,15 +438,24 @@ def find_low_prob_cues(
         if low_runs:
             rows.append({
                 "i": i,
-                "start": c.start,
+                "start": round(first_low_s, 2) if first_low_s is not None else c.start,
                 "text": c.text,
                 "detail": "、".join(low_runs),
             })
     return rows
 
 
-def check_split_hygiene(edited_cues: list[sc.Cue], max_chars: int = DEFAULT_MAX_CHARS) -> list[dict]:
-    """检查单行长度上限与切条易错点。"""
+def check_split_hygiene(
+    edited_cues: list[sc.Cue],
+    max_chars: int = DEFAULT_MAX_CHARS,
+    *,
+    words: list[sc.Word] | None = None,
+    _spans: list[sc.Span] | None = None,
+) -> list[dict]:
+    """检查单行长度上限、残留标点与切条易错点。有 words.json 时用真实词间停顿判断词组拆开。"""
+    spans = _spans
+    if spans is None and words:
+        spans = sc.align_chars([c.text for c in edited_cues], sc.words_to_chars(words))
     rows: list[dict] = []
     for i, c in enumerate(edited_cues):
         n = len(sc.norm(c.text))
@@ -319,15 +463,21 @@ def check_split_hygiene(edited_cues: list[sc.Cue], max_chars: int = DEFAULT_MAX_
             rows.append({"kind": "多行", "i": i + 1, "start": c.start, "text": c.text, "detail": "横屏 HUD 严禁两行"})
         if BRACKETS.search(c.text):
             rows.append({"kind": "括号注释", "i": i + 1, "start": c.start, "text": c.text, "detail": "Agent 不得自加，用户手加则保留"})
+        if sc.CN_PUNCT.search(c.text):
+            rows.append({"kind": "残留标点", "i": i + 1, "start": c.start, "text": c.text, "detail": "subtitles.txt 不留中文标点"})
         if n > max_chars:
             rows.append({"kind": "偏长行", "i": i + 1, "start": c.start, "text": c.text, "detail": f"{n} 字（建议 ≤{max_chars}）"})
         if i + 1 < len(edited_cues):
             nx = edited_cues[i + 1]
-            if ds._ends_with_number(c.text) and ds._starts_with_unit_tail(nx.text):
+            if sc.ends_with_number(c.text) and sc.starts_with_unit_tail(nx.text):
                 rows.append({"kind": "数字单位拆开", "i": i + 1, "start": c.start, "text": c.text, "detail": f"→ {nx.text}"})
             else:
                 t = sc.norm(c.text)
-                if nx.start - c.end < 0.35 and (t.endswith(HANG_END) or sc.norm(nx.text).startswith(HANG_HEAD)):
+                if spans is not None and spans[i].se is not None and spans[i + 1].ss is not None:
+                    gap = spans[i + 1].ss - spans[i].se
+                else:
+                    gap = nx.start - c.end
+                if gap < 0.35 and (t.endswith(HANG_END) or sc.norm(nx.text).startswith(HANG_HEAD)):
                     rows.append({"kind": "词组拆开", "i": i + 1, "start": c.start, "text": c.text, "detail": f"→ {nx.text}"})
     return rows
 
@@ -376,6 +526,8 @@ def render_report(
         lines.append("| --- | --- | --- | --- | --- |")
         for e in blocked[:max_rows]:
             lines.append(f"| {e.cue_i} | {sc.fmt_clock(e.start)} | `{_esc(e.old or '∅')}` → `{_esc(e.new or '∅')}` | {e.reason} | {_esc(e.cue_text)} |")
+        if len(blocked) > max_rows:
+            lines.append(f"| … | | 另有 {len(blocked) - max_rows} 处 | | |")
 
     if warned:
         lines.append(f"\n## 2. 语气词删减提醒（{len(warned)}）")
@@ -383,6 +535,8 @@ def render_report(
         lines.append("| --- | --- | --- | --- |")
         for e in warned[:max_rows]:
             lines.append(f"| {e.cue_i} | {sc.fmt_clock(e.start)} | `{_esc(e.old)}` | {_esc(e.cue_text)} |")
+        if len(warned) > max_rows:
+            lines.append(f"| … | | 另有 {len(warned) - max_rows} 处 | |")
 
     if allowed:
         lines.append(f"\n## 3. 已放行的自动纠错（{len(allowed)}，快速扫一眼即可）")
@@ -434,7 +588,10 @@ def main() -> int:
     if args.export_pause:
         if not args.words:
             raise SystemExit("--export-pause 需要同时传 --words <wav>.words.json")
-        words = load_words_json(Path(args.words).expanduser())
+        words_p = Path(args.words).expanduser()
+        if not words_p.is_file():
+            raise SystemExit(f"找不到 --words 文件：{words_p}")
+        words = load_words_json(words_p)
         out_pause = Path(args.export_pause).expanduser()
         ds.write_pause_stream(out_pause, ds.to_tokens(words))
         print(f"写入停顿流 {out_pause}")
@@ -453,9 +610,18 @@ def main() -> int:
     glossary = load_glossary(glossary_path, near_txt=txt_path, extra_prompt=args.prompt)
     edits = check_pinyin_lock(draft_cues, edited_cues, glossary=glossary)
 
-    words_path = Path(args.words).expanduser() if args.words else _infer_words_path(draft_path)
-    low_prob_rows = find_low_prob_cues(edited_cues, load_words_json(words_path), low_prob=args.low_prob) if words_path and words_path.is_file() else []
-    hygiene_rows = check_split_hygiene(edited_cues, max_chars=args.max_chars)
+    if args.words:
+        words_path = Path(args.words).expanduser()
+        if not words_path.is_file():
+            raise SystemExit(f"找不到 --words 文件：{words_path}")
+    else:
+        words_path = _infer_words_path(draft_path)
+
+    words = load_words_json(words_path) if words_path and words_path.is_file() else []
+    asr = sc.words_to_chars(words) if words else None
+    spans = sc.align_chars([c.text for c in edited_cues], asr) if asr else None
+    low_prob_rows = find_low_prob_cues(edited_cues, words, low_prob=args.low_prob, _asr=asr, _spans=spans) if words else []
+    hygiene_rows = check_split_hygiene(edited_cues, max_chars=args.max_chars, _spans=spans)
 
     report_md = render_report(txt_path.name, len(edited_cues), edits, low_prob_rows, hygiene_rows)
     print(report_md, end="")
