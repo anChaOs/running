@@ -47,6 +47,19 @@ _KEEP_COLON = "\x01"
 _DEC_DOT = re.compile(r"(?<=\d)\.(?=\d)")
 _PACE_COLON = re.compile(r"(?<=\d)[:：](?=\d)")
 _INITIALS = ("zh", "ch", "sh", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "r", "z", "c", "s", "y", "w")
+_ASCII_ONSETS: dict[str, set[str]] = {
+    "a": {"a", "e", "y"}, "b": {"b", "p"}, "c": {"c", "k", "s", "g", "x"},
+    "d": {"d", "t"}, "e": {"e", "y", "a"}, "f": {"f", "a", "e"},
+    "g": {"g", "k", "j"}, "h": {"h", "a", "e"}, "i": {"y", "a", "e"},
+    "j": {"j", "z"}, "k": {"k", "g", "q"}, "l": {"l", "a", "e", "r"},
+    "m": {"m", "a", "e"}, "n": {"l", "a", "e"}, "o": {"o", "w", "e"},
+    "p": {"p", "b"}, "q": {"q", "k"}, "r": {"r", "l", "a", "e"},
+    "s": {"s", "x", "a", "e", "z"}, "t": {"t", "d"}, "u": {"w", "y"},
+    "v": {"w", "f"}, "w": {"w"}, "x": {"x", "a", "e", "s"},
+    "y": {"y", "w"}, "z": {"z", "c", "s"},
+    "0": {"l"}, "1": {"y"}, "2": {"e", "t"}, "3": {"s"}, "4": {"s"},
+    "5": {"w"}, "6": {"l"}, "7": {"q"}, "8": {"b"}, "9": {"j"},
+}
 
 
 def _lock_norm(text: str) -> str:
@@ -332,6 +345,35 @@ def _allow_cjk_glossary_fix(
     return False
 
 
+def _cjk_matches_ascii_phonetics(py_old: list[set[str]], ascii_term: str) -> bool:
+    """校验中文音译片段与英文专名的音近关系（防「很好→PB」「随便→Nike」旁路逃逸）。"""
+    chars = [ch for ch in ascii_term.lower() if ch in _ASCII_ONSETS]
+    if not chars or not py_old:
+        return False
+    first_allowed = _ASCII_ONSETS[chars[0]]
+    if len(chars) <= 3:
+        key_chars = chars
+    else:
+        key_chars = [chars[0]] + [ch for ch in chars[1:] if ch not in "aeiou"]
+    pool: set[str] = set()
+    for ch in key_chars:
+        pool |= _ASCII_ONSETS[ch]
+
+    def _onsets(pyset: set[str]) -> set[str]:
+        out: set[str] = set()
+        for p in pyset:
+            fp = _fuzzy_pinyin(p)
+            if fp:
+                out.add(fp[0])
+        return out
+
+    if not (_onsets(py_old[0]) & first_allowed):
+        return False
+    hits = sum(1 for pyset in py_old if _onsets(pyset) & pool)
+    need = len(py_old) if len(py_old) <= 2 else max(2, (len(py_old) + 1) // 2)
+    return hits >= need
+
+
 def _allow_non_cjk_glossary_fix(
     old_seg: str,
     new_seg: str,
@@ -339,8 +381,9 @@ def _allow_non_cjk_glossary_fix(
     j1: int,
     j2: int,
     glossary: set[str],
+    to_pinyin_sets=None,
 ) -> bool:
-    """非全中文替换的词库兜底：放行音译→英文专名（阔罗斯→COROS）和英文拼写修复，拦截意译缩写（个人最好成绩→PB、佳明→Garmin）。"""
+    """非全中文替换的词库兜底：放行音译→英文专名（阔罗斯→COROS）和英文拼写修复，拦截意译与无音近改写（很好→PB、随便→Nike、佳明→Garmin）。"""
     terms = _matched_glossary_terms(new_seg, edited_norm, j1, j2, glossary)
     ascii_terms = [t for t in terms if re.search(r"[A-Za-z0-9]", t)]
     if not ascii_terms:
@@ -350,8 +393,13 @@ def _allow_non_cjk_glossary_fix(
             return False
         term_len = max(len(t) for t in ascii_terms)
         if term_len <= 3:
-            return len(old_seg) <= term_len + 1
-        return len(old_seg) <= min(term_len, 5)
+            if len(old_seg) > term_len + 1:
+                return False
+        elif len(old_seg) > min(term_len, 5):
+            return False
+        py_fn = to_pinyin_sets or _get_pinyin_sets()
+        py_old = py_fn(old_seg)
+        return any(_cjk_matches_ascii_phonetics(py_old, t) for t in ascii_terms)
     return abs(len(old_seg) - len(new_seg)) <= 3 and len(old_seg) <= max(len(new_seg) * 2, 4)
 
 
@@ -485,7 +533,7 @@ def check_pinyin_lock(
                         reason, sev = "低置信听错改写（需确认）", "warn"
                     else:
                         reason, sev = "疑似润色/非同音改写", "block"
-            elif _allow_non_cjk_glossary_fix(old_seg, new_seg, edited_norm, j1, j2, glossary):
+            elif _allow_non_cjk_glossary_fix(old_seg, new_seg, edited_norm, j1, j2, glossary, to_pinyin_sets=to_pinyin_sets):
                 reason, sev = "专名/词库纠错", "allow"
             else:
                 reason, sev = "疑似润色/非同音改写", "block"

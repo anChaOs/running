@@ -26,7 +26,7 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
 ## 阶段一：多模态听音频直出初稿与停门
 
 1. **AGY 多模态原生听音频（主路径，默认 `gemini-4-hydrogen-medium`）**：
-   - 脚本会自动按 Silero VAD 静音空隙把音频切成 ~2.5 分钟 mp3 分段（存入 `asr/chunks/`），并发调用 `agy -p` 真正听音频，直接输出忠于原句且已断行（≤15 字、无中文标点）的 `episodes/YYYY-MM-DD-slug/subtitles.txt`，并生成 `asr/multimodal-report.md`（列出模型自报存疑与切条提醒）。
+   - 脚本会自动按 Silero VAD 静音空隙把音频切成 ~2.5 分钟 mp3 分段（存入 `asr/chunks/`），并发调用 `agy -p` 通过云端 Gemini 模型听音频（注意：音频分片会发往云端，如对隐私有纯本地要求请改用离线 Whisper 回退路径），直接输出忠于原句且已断行（目标 7～14 字、无中文标点）的 `episodes/YYYY-MM-DD-slug/subtitles.txt`，并生成 `asr/multimodal-report.md`（列出模型自报存疑、硬切接缝与偏长/切条提醒）。
    - **支持通过提示词自定义模型与思考级别**：用户如果在对话里指定了模型或思考级别（例如「用 `gemini-4-neon-high` 做字幕」「换 `gemini-4-carbon-medium`」「思考级别开 `high`」），透传 `--model <模型名>` / `--effort <none|low|medium|high|xhigh|max>`；未指定时保持默认 `gemini-4-hydrogen-medium`（可用 `agy models` 查询可选 Gemini 模型）。
    ```bash
    .venv/bin/python tools/subs/multimodal_subs.py \
@@ -44,8 +44,8 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
    ```
 2. **离线回退路径（仅当 `agy` 不可用或用户明确要求用 Whisper 时）**：
    - 先用 `draft_subs.py` 跑 `faster-whisper large-v3-turbo` 出初稿与 `asr/*.pause.txt`，再参考 [split-checklist.md](references/split-checklist.md) 与 `tools/subs/running_glossary.txt` 做语义断行与极简纠错，最后跑 `refine_subs.py --draft ... --txt ... --report .../asr/review-focus.md` 过拼音锁护栏。
-3. **立刻停门交稿**：写完 `subtitles.txt` 后立刻停（`assets.md` 写 `subs: waiting-review`），**不要对口型、不要写简介、不要自动打开编辑器或播放器**。等并行准备收尾后核对 `logs/todo.md`（`hud-render: done`、`loudness-measure: done`，`subs` 仍为 `waiting-review`）。把 `asr/multimodal-report.md` 的摘要与存疑项发给用户，并附：
-   > 已用多模态听音频（模型：`<实际模型>`）直出并完成断行，上面列出了模型自报存疑与切条提醒（可优先只核对这些位置）。这一轮改错字和换行即可，优先动 `episodes/YYYY-MM-DD-slug/subtitles.txt`，时间先别动。要不要打开这份 txt 和审片预览？改好了直接发：
+3. **立刻停门交稿**：写完 `subtitles.txt` 后立刻停（`assets.md` 写 `subs: waiting-review`），**不要对口型、不要写简介、不要自动打开编辑器或播放器**。等并行准备收尾后核对 `logs/todo.md`（`hud-render: done`、`loudness-measure: done`，`subs` 仍为 `waiting-review`）。把 `asr/multimodal-report.md` 的摘要、模型存疑项、硬切接缝与全部偏长行/单字条一并发给用户，并附：
+   > 已用多模态听音频（模型：`<实际模型>`）直出并完成断行，上面列出了模型自报存疑、硬切接缝与偏长/切条提醒（可优先逐项核对）。这一轮改错字和换行即可，优先动 `episodes/YYYY-MM-DD-slug/subtitles.txt`，时间先别动。要不要打开这份 txt 和审片预览？改好了直接发：
    >
    > `改好了`
 

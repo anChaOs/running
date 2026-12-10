@@ -229,6 +229,9 @@ def test_glossary_anchor_blocks_synonym_polishing_and_allows_proper_nouns():
         ("周日跑一个长距离慢跑", "周日跑一个LSD"),
         ("我买了个佳明表", "我买了个Garmin表"),
         ("测一下最大摄氧量", "测一下VO2max"),
+        ("今天状态很好", "今天状态PB"),
+        ("这双鞋随便穿", "这双鞋Nike穿"),
+        ("这块表不错", "这块表COROS"),
     ]
     for a, b in bad_pairs:
         edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)], glossary=glossary)
@@ -244,6 +247,8 @@ def test_glossary_anchor_blocks_synonym_polishing_and_allows_proper_nouns():
         ("穿了一双亚克士", "穿了一双亚瑟士"),
         ("今天练法特拉克", "今天练法特莱克"),
         ("手表用的阔罗斯", "手表用的COROS"),
+        ("手表用的嘎敏", "手表用的Garmin"),
+        ("穿了一双奈克", "穿了一双Nike"),
         ("今天刷了皮比", "今天刷了PB"),
         ("手表用的garman", "手表用的Garmin"),
     ]

@@ -36,16 +36,17 @@ import todo_list  # noqa: E402
 
 DEFAULT_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_CHUNK_SEC = 150.0
+MIN_CHUNK_SEC = 40.0
 MAX_CHUNK_SEC = 180.0
 DEFAULT_BITRATE = "48k"
 DEFAULT_JOBS = 3
 DEFAULT_TIMEOUT = 180
 DEFAULT_MAX_CHARS = 16
+CHUNK_SCHEMA_VER = "v2"
 EFFORT_CHOICES = ("none", "low", "medium", "high", "xhigh", "max")
 
 _CJK_SPACE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 _FENCE_JSON = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
-_LEAD_NUM = re.compile(r"^\s*(?:\d+[\.\)、]\s*|[-*•]\s*)")
 _TIME_PREFIX = re.compile(r"^\s*\d+:\d{2}:\d{2}\.\d{2}[–-]\d+:\d{2}:\d{2}\.\d{2}\s+")
 
 
@@ -55,6 +56,7 @@ class AudioChunk:
     start: float
     end: float
     path: Path
+    hard_cut_end: bool = False
 
     @property
     def dur(self) -> float:
@@ -76,35 +78,80 @@ def _media_dir_from_audio(audio: Path) -> Path:
     return path.parent
 
 
-def compute_split_points(
+def compute_split_plan(
     dur: float,
     vad: list[tuple[float, float]],
     target_sec: float = DEFAULT_CHUNK_SEC,
-    max_sec: float = MAX_CHUNK_SEC,
+    max_sec: float | None = None,
     window_sec: float = 30.0,
-) -> list[float]:
-    """在 Silero VAD 静音空隙里选切点，避免把字从中间劈开。"""
+) -> list[tuple[float, float, bool]]:
+    """在 Silero VAD 静音空隙里选切点，返回 [(start, end, hard_cut_end), ...]。
+
+    保证切点严格递增不会死循环；窗口内找不到 ≥0.40s 静音时硬切并标记 hard_cut_end=True。
+    """
+    if target_sec < MIN_CHUNK_SEC:
+        raise ValueError(f"--chunk-sec 不能小于 {MIN_CHUNK_SEC:g}s（收到 {target_sec:g}s）")
     if dur <= 0:
-        return [0.0]
+        return []
+    eff_max = max_sec if max_sec is not None else max(target_sec + 30.0, MAX_CHUNK_SEC)
+    eff_max = max(eff_max, target_sec)
+    eff_win = min(window_sec, target_sec * 0.25)
+
     gaps: list[tuple[float, float]] = []
     for i in range(len(vad) - 1):
         g_start, g_end = vad[i][1], vad[i + 1][0]
         if g_end - g_start >= 0.40:
             gaps.append(((g_start + g_end) / 2.0, g_end - g_start))
 
-    cuts = [0.0]
+    segments: list[tuple[float, float, bool]] = []
     t = 0.0
-    while dur - t > max_sec:
+    while dur - t > eff_max:
         target = t + target_sec
-        cands = [g for g in gaps if target - window_sec <= g[0] <= target + window_sec]
+        min_next = t + max(10.0, target_sec * 0.5)
+        cands = [g for g in gaps if max(min_next, target - eff_win) <= g[0] <= min(dur - 5.0, target + eff_win)]
         if cands:
-            best = max(cands, key=lambda x: x[1])[0]
+            best = round(max(cands, key=lambda x: x[1])[0], 2)
+            hard = False
         else:
-            best = target
-        cuts.append(round(best, 2))
+            best = round(min(target, dur - 5.0), 2)
+            hard = True
+        if best <= t:
+            break
+        segments.append((round(t, 2), best, hard))
         t = best
-    cuts.append(round(dur, 2))
-    return cuts
+    segments.append((round(t, 2), round(dur, 2), False))
+    return segments
+
+
+def compute_split_points(
+    dur: float,
+    vad: list[tuple[float, float]],
+    target_sec: float = DEFAULT_CHUNK_SEC,
+    max_sec: float | None = None,
+    window_sec: float = 30.0,
+) -> list[float]:
+    """返回切点时刻列表（兼容旧调用）。"""
+    plan = compute_split_plan(dur, vad, target_sec=target_sec, max_sec=max_sec, window_sec=window_sec)
+    if not plan:
+        return [0.0]
+    return [plan[0][0]] + [seg[1] for seg in plan]
+
+
+def plan_audio_chunks(
+    wav: Path,
+    chunks_dir: Path,
+    *,
+    chunk_sec: float = DEFAULT_CHUNK_SEC,
+) -> list[AudioChunk]:
+    """仅计算切分计划，不写磁盘（供 --dry-run 使用）。"""
+    audio = sc.load_audio(wav)
+    dur = len(audio) / sc.SR
+    vad = sc.vad_segments(audio, min_silence_ms=250)
+    plan = compute_split_plan(dur, vad, target_sec=chunk_sec)
+    return [
+        AudioChunk(idx, a, b, chunks_dir / f"chunk_{idx:02d}.mp3", hard_cut_end=hard)
+        for idx, (a, b, hard) in enumerate(plan, 1)
+    ]
 
 
 def slice_audio_chunks(
@@ -116,14 +163,20 @@ def slice_audio_chunks(
 ) -> list[AudioChunk]:
     """按静音切出 mp3 分段到 asr/chunks/；音频与参数未变时直接复用缓存。"""
     st = wav.stat()
-    sig = f"{wav.resolve()}|{st.st_size}|{int(st.st_mtime)}|{chunk_sec:.1f}|{bitrate}"
+    sig = f"{CHUNK_SCHEMA_VER}|{wav.resolve()}|{st.st_size}|{st.st_mtime_ns}|{chunk_sec:.3f}|{bitrate}"
     manifest_p = chunks_dir / "manifest.json"
     if manifest_p.is_file():
         try:
             cached = json.loads(manifest_p.read_text(encoding="utf-8"))
             if cached.get("sig") == sig:
                 items = [
-                    AudioChunk(c["index"], c["start"], c["end"], Path(c["path"]))
+                    AudioChunk(
+                        c["index"],
+                        c["start"],
+                        c["end"],
+                        Path(c["path"]),
+                        hard_cut_end=bool(c.get("hard_cut_end", False)),
+                    )
                     for c in cached.get("chunks", [])
                 ]
                 if items and all(it.path.is_file() for it in items):
@@ -131,39 +184,37 @@ def slice_audio_chunks(
         except Exception:  # noqa: BLE001
             pass
 
-    audio = sc.load_audio(wav)
-    dur = len(audio) / sc.SR
-    vad = sc.vad_segments(audio, min_silence_ms=250)
-    cuts = compute_split_points(dur, vad, target_sec=chunk_sec, max_sec=max(chunk_sec + 30.0, MAX_CHUNK_SEC))
-
+    planned = plan_audio_chunks(wav, chunks_dir, chunk_sec=chunk_sec)
     chunks_dir.mkdir(parents=True, exist_ok=True)
-    # 清理旧的多余分片
     for old in chunks_dir.glob("chunk_*.mp3"):
         old.unlink(missing_ok=True)
 
-    chunks: list[AudioChunk] = []
-    for idx in range(len(cuts) - 1):
-        a, b = cuts[idx], cuts[idx + 1]
-        mp3 = chunks_dir / f"chunk_{idx + 1:02d}.mp3"
+    for c in planned:
         subprocess.run(
             [
                 "ffmpeg", "-y", "-loglevel", "error",
-                "-ss", f"{a:.2f}", "-to", f"{b:.2f}",
+                "-ss", f"{c.start:.2f}", "-to", f"{c.end:.2f}",
                 "-i", str(wav),
                 "-c:a", "libmp3lame", "-b:a", bitrate,
-                str(mp3),
+                str(c.path),
             ],
             check=True,
         )
-        chunks.append(AudioChunk(idx + 1, a, b, mp3))
 
     manifest_p.write_text(
         json.dumps(
             {
                 "sig": sig,
                 "chunks": [
-                    {"index": c.index, "start": c.start, "end": c.end, "dur": c.dur, "path": str(c.path)}
-                    for c in chunks
+                    {
+                        "index": c.index,
+                        "start": c.start,
+                        "end": c.end,
+                        "dur": c.dur,
+                        "hard_cut_end": c.hard_cut_end,
+                        "path": str(c.path),
+                    }
+                    for c in planned
                 ],
             },
             ensure_ascii=False,
@@ -171,7 +222,7 @@ def slice_audio_chunks(
         ),
         encoding="utf-8",
     )
-    return chunks
+    return planned
 
 
 def _load_glossary_words(glossary_path: Path | None) -> list[str]:
@@ -233,56 +284,68 @@ def clean_subtitle_line(raw: str, episode_prompt: str | None = None) -> str:
     return s
 
 
-def parse_agy_response(raw_stdout: str, episode_prompt: str | None = None) -> tuple[list[str], list[dict[str, str]]]:
-    """解析 agy -p 返回的 JSON（带围栏/前后杂讯容错及纯文本回退）。"""
+def _extract_json_payload(text: str) -> dict | None:
+    """稳健提取含 `lines` 列表的 JSON 对象，容忍前后杂讯与其他花括号。"""
+    decoder = json.JSONDecoder()
+    # 1. 优先扫描 ```json ... ``` 围栏
+    for m in _FENCE_JSON.finditer(text):
+        try:
+            obj = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("lines"), list):
+            return obj
+
+    # 2. 扫描正文中每个 '{'，用 raw_decode 逐个尝试，避免首尾额外花括号破坏解析
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            return None
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("lines"), list):
+            return obj
+        pos = max(end, idx + 1)
+
+
+def parse_agy_response(
+    raw_stdout: str,
+    episode_prompt: str | None = None,
+) -> tuple[list[str], list[dict[str, str]], bool]:
+    """严格解析 agy -p 返回的 JSON。
+
+    返回 (lines, uncertain, parsed_ok)。解析失败时返回 ([], [], False)，绝不把解释性废话误当字幕。
+    """
     text = raw_stdout.strip()
     if not text:
-        return [], []
+        return [], [], False
 
-    data = None
-    # 1. 优先提取 ```json ... ``` 围栏
-    m = _FENCE_JSON.search(text)
-    if m:
-        try:
-            data = json.loads(m.group(1))
-        except json.JSONDecodeError:
-            data = None
-    # 2. 尝试整段或首尾大括号切片解析 JSON
+    data = _extract_json_payload(text)
     if data is None:
-        lo, hi = text.find("{"), text.rfind("}")
-        if lo != -1 and hi > lo:
-            try:
-                data = json.loads(text[lo:hi + 1])
-            except json.JSONDecodeError:
-                data = None
+        return [], [], False
 
-    if isinstance(data, dict) and isinstance(data.get("lines"), list):
-        lines = [clean_subtitle_line(str(x), episode_prompt) for x in data["lines"]]
-        lines = [x for x in lines if x]
-        uncertain: list[dict[str, str]] = []
-        raw_unc = data.get("uncertain")
-        if isinstance(raw_unc, list):
-            for item in raw_unc:
-                if isinstance(item, dict):
-                    t = clean_subtitle_line(str(item.get("text", "")), episode_prompt)
-                    note = str(item.get("note", "")).strip()
-                    if t or note:
-                        uncertain.append({"text": t, "note": note})
-                elif isinstance(item, str) and item.strip():
-                    uncertain.append({"text": "", "note": item.strip()})
-        return lines, uncertain
+    raw_lines = data["lines"]
+    if not all(isinstance(x, (str, int, float)) for x in raw_lines):
+        return [], [], False
 
-    # 3. 兜底：按行解析纯文本输出
-    lines = []
-    for raw_ln in text.splitlines():
-        ln = raw_ln.strip()
-        if not ln or ln.startswith(("```", "#", "{", "}")):
-            continue
-        ln = _LEAD_NUM.sub("", ln)
-        cleaned = clean_subtitle_line(ln, episode_prompt)
-        if cleaned:
-            lines.append(cleaned)
-    return lines, []
+    lines = [clean_subtitle_line(str(x), episode_prompt) for x in raw_lines]
+    lines = [x for x in lines if x]
+    uncertain: list[dict[str, str]] = []
+    raw_unc = data.get("uncertain")
+    if isinstance(raw_unc, list):
+        for item in raw_unc:
+            if isinstance(item, dict):
+                t = clean_subtitle_line(str(item.get("text", "")), episode_prompt)
+                note = str(item.get("note", "")).strip()
+                if t or note:
+                    uncertain.append({"text": t, "note": note})
+            elif isinstance(item, str) and item.strip():
+                uncertain.append({"text": "", "note": item.strip()})
+    return lines, uncertain, True
 
 
 def transcribe_chunk_with_agy(
@@ -296,6 +359,7 @@ def transcribe_chunk_with_agy(
     agy_bin: str = "agy",
     timeout: int = DEFAULT_TIMEOUT,
     retries: int = 1,
+    backoff_base: float = 2.0,
 ) -> ChunkResult:
     """调用 agy -p 听单段音频并返回清洗后的字幕行和存疑列表。"""
     prompt = build_chunk_prompt(
@@ -317,6 +381,8 @@ def transcribe_chunk_with_agy(
     last_err = ""
     t0 = time.time()
     for attempt in range(retries + 1):
+        if attempt > 0 and backoff_base > 0:
+            time.sleep(backoff_base * attempt)
         try:
             proc = subprocess.run(
                 cmd,
@@ -331,39 +397,41 @@ def transcribe_chunk_with_agy(
         if proc.returncode != 0:
             last_err = f"chunk {chunk.index} agy 退出码 {proc.returncode}：{proc.stderr.strip()[:300]}"
             continue
-        lines, uncertain = parse_agy_response(proc.stdout, episode_prompt=episode_prompt)
-        if lines or (attempt == retries and '"lines"' in proc.stdout):
+        lines, uncertain, parsed_ok = parse_agy_response(proc.stdout, episode_prompt=episode_prompt)
+        if parsed_ok:
             return ChunkResult(chunk, lines, uncertain, round(time.time() - t0, 1))
-        last_err = f"chunk {chunk.index} 未解析出有效字幕：{proc.stdout.strip()[:200]}"
+        last_err = f"chunk {chunk.index} 未解析出合法 JSON lines 数组：{proc.stdout.strip()[:240]}"
     raise RuntimeError(last_err or f"chunk {chunk.index} 转写失败")
 
 
 def build_draft_cues(results: list[ChunkResult]) -> list[sc.Cue]:
-    """把各分段字幕按字数比例分配草稿占位时间戳（保证单调不重叠；真实口型时间交阶段二 force_align.py）。"""
+    """把各分段字幕按字数比例铺在各自 [chunk.start, chunk.end] 内，严格单调且绝不挤推后续分段。"""
     cues: list[sc.Cue] = []
     for res in sorted(results, key=lambda r: r.chunk.index):
         if not res.lines:
             continue
-        a, b = res.chunk.start, res.chunk.end
-        span = max(b - a, len(res.lines) * 0.25)
+        a = res.chunk.start
+        b = max(res.chunk.end, a + 0.10)
+        if cues and a < cues[-1].end:
+            a = cues[-1].end
+            b = max(b, a + 0.10)
+        span = b - a
         weights = [max(len(sc.norm(ln)), 1) for ln in res.lines]
         tot = sum(weights)
         acc = 0
-        for ln, w in zip(res.lines, weights):
+        seg_cues: list[sc.Cue] = []
+        for idx, (ln, w) in enumerate(zip(res.lines, weights)):
             s = a + span * (acc / tot)
             acc += w
-            e = a + span * (acc / tot)
-            if e <= s + 0.05:
-                e = s + 0.20
-            cues.append(sc.Cue(round(s, 2), round(e, 2), ln))
-    # 确保严格单调不重叠
-    for i in range(len(cues) - 1):
-        if cues[i].end > cues[i + 1].start:
-            cues[i].end = max(round(cues[i].start + 0.10, 2), round(cues[i + 1].start - 0.02, 2))
-        if cues[i + 1].start < cues[i].end:
-            cues[i + 1].start = cues[i].end
-            if cues[i + 1].end <= cues[i + 1].start:
-                cues[i + 1].end = round(cues[i + 1].start + 0.20, 2)
+            e = b if idx == len(res.lines) - 1 else a + span * (acc / tot)
+            seg_cues.append(sc.Cue(round(s, 2), round(e, 2), ln))
+        # 段内修补四舍五入导致的零长度或倒挂，但尾端严守 <= b
+        for i, c in enumerate(seg_cues):
+            if i > 0 and c.start < seg_cues[i - 1].end:
+                c.start = seg_cues[i - 1].end
+            if c.end <= c.start:
+                c.end = round(c.start + 0.01, 2)
+        cues.extend(seg_cues)
     return cues
 
 
@@ -383,17 +451,22 @@ def render_multimodal_report(
     lens = [len(sc.norm(c.text)) for c in cues]
     avg_len = (sum(lens) / len(lens)) if lens else 0.0
     max_len = max(lens) if lens else 0
+    ordered = sorted(results, key=lambda r: r.chunk.index)
     unc_rows: list[tuple[str, str, str]] = []
-    for res in sorted(results, key=lambda r: r.chunk.index):
+    hard_cuts: list[AudioChunk] = []
+    for res in ordered:
         window = f"{sc.fmt_clock(res.chunk.start)}–{sc.fmt_clock(res.chunk.end)}"
         for u in res.uncertain:
             unc_rows.append((window, u.get("text", ""), u.get("note", "")))
+        if res.chunk.hard_cut_end:
+            hard_cuts.append(res.chunk)
 
     model_label = f"{model} (effort={effort})" if effort else model
     lines = [
         f"# 多模态字幕听写报告：{txt_name}",
         (
-            f"模型：`{model_label}`｜分段 {len(results)} 段｜共 {len(cues)} 条（均值 {avg_len:.1f} 字，最长 {max_len} 字）｜"
+            f"模型：`{model_label}`｜分段 {len(results)} 段（硬切 {len(hard_cuts)} 处）｜"
+            f"共 {len(cues)} 条（均值 {avg_len:.1f} 字，最长 {max_len} 字）｜"
             f"模型自报存疑 **{len(unc_rows)}** 处｜切条/长度提醒 {len(hygiene_rows)} 条｜耗时 {total_elapsed:.1f}s"
         ),
     ]
@@ -403,8 +476,15 @@ def render_multimodal_report(
         lines.append("| --- | --- | --- |")
         for win, text, note in unc_rows:
             lines.append(f"| {win} | {_esc(text)} | {_esc(note)} |")
+    if hard_cuts:
+        lines.append(f"\n## 2. 硬切接缝提醒（{len(hard_cuts)}，窗口内无 ≥0.4s 静音，请核对接缝处是否缺半个字）")
+        lines.append("| 接缝时间 | 分段 |")
+        lines.append("| --- | --- |")
+        for hc in hard_cuts:
+            lines.append(f"| {sc.fmt_clock(hc.end)} | chunk {hc.index} → {hc.index + 1} |")
     if hygiene_rows:
-        lines.append(f"\n## 2. 偏长行与切条提醒（{len(hygiene_rows)}）")
+        sec_n = 3 if hard_cuts else 2
+        lines.append(f"\n## {sec_n}. 偏长行与切条提醒（{len(hygiene_rows)}）")
         lines.append("| 类型 | # | 时间 | 字幕 | 说明 |")
         lines.append("| --- | --- | --- | --- | --- |")
         for r in hygiene_rows[:60]:
@@ -414,19 +494,21 @@ def render_multimodal_report(
             )
         if len(hygiene_rows) > 60:
             lines.append(f"| … | | | 另有 {len(hygiene_rows) - 60} 条 | |")
-    if not unc_rows and not hygiene_rows:
-        lines.append("\n本轮无自报存疑与切条提醒，可快速通览后回复「改好了」进入阶段二 `force_align.py` 对口型。")
+    if not unc_rows and not hard_cuts and not hygiene_rows:
+        lines.append("\n本轮无自报存疑、硬切接缝与切条提醒，可快速通览后回复「改好了」进入阶段二 `force_align.py` 对口型。")
     else:
-        lines.append("\n建议优先核对上述存疑与切条提醒；改好后回复「改好了」，由 `force_align.py` 统一重写精确口型时间。")
+        lines.append("\n建议优先核对上述存疑、硬切接缝与偏长/切条提醒；改好后回复「改好了」，由 `force_align.py` 统一重写精确口型时间。")
     return "\n".join(lines) + "\n"
 
 
 def _run(args) -> int:
-    txt = Path(args.txt).expanduser()
-    if txt.exists() and not args.force:
-        raise SystemExit(f"{txt} 已存在。人手改过的字不要被初稿冲掉；确实要重来加 --force。")
+    if args.chunk_sec < MIN_CHUNK_SEC:
+        raise SystemExit(f"--chunk-sec 不能小于 {MIN_CHUNK_SEC:g}s（收到 {args.chunk_sec:g}s）")
 
+    txt = Path(args.txt).expanduser()
     if not args.dry_run:
+        if txt.exists() and not args.force:
+            raise SystemExit(f"{txt} 已存在。人手改过的字不要被初稿冲掉；确实要重来加 --force。")
         if not args.allow_any_model and args.model.lower().startswith("claude"):
             raise SystemExit(
                 f"模型 {args.model!r} 不支持原生听音频，请改用 Gemini 多模态模型（默认 {DEFAULT_MODEL}，可用 `agy models` 查看），或加 --allow-any-model 强行尝试。"
@@ -436,9 +518,23 @@ def _run(args) -> int:
 
     t0 = time.time()
     wav = sc.ensure_wav(Path(args.audio).expanduser())
+    chunks_dir = wav.parent / "chunks"
+
+    if args.dry_run:
+        chunks = plan_audio_chunks(wav, chunks_dir, chunk_sec=args.chunk_sec)
+        print(
+            f"[multimodal dry-run] model={args.model}"
+            + (f" effort={args.effort}" if args.effort else "")
+            + f" chunks={len(chunks)} jobs={args.jobs}",
+            file=sys.stderr,
+        )
+        for c in chunks:
+            mark = " [HARD-CUT]" if c.hard_cut_end else ""
+            print(f"  chunk_{c.index:02d}: {sc.fmt_clock(c.start)}–{sc.fmt_clock(c.end)} ({c.dur:.1f}s){mark} -> {c.path}")
+        return 0
+
     episode_prompt = sc.resolve_prompt(args.prompt, txt)
     glossary_words = _load_glossary_words(Path(args.glossary).expanduser() if args.glossary else None)
-    chunks_dir = wav.parent / "chunks"
     chunks = slice_audio_chunks(wav, chunks_dir, chunk_sec=args.chunk_sec, bitrate=args.bitrate)
 
     print(
@@ -447,10 +543,6 @@ def _run(args) -> int:
         + f" chunks={len(chunks)} jobs={args.jobs}",
         file=sys.stderr,
     )
-    if args.dry_run:
-        for c in chunks:
-            print(f"  chunk_{c.index:02d}: {sc.fmt_clock(c.start)}–{sc.fmt_clock(c.end)} ({c.dur:.1f}s) -> {c.path}")
-        return 0
 
     results: list[ChunkResult] = []
     max_workers = max(1, min(args.jobs, len(chunks)))
@@ -528,7 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--effort", choices=EFFORT_CHOICES, help="可选思考级别（none|low|medium|high|xhigh|max）；不传则用模型默认档位")
     ap.add_argument("--prompt", help="专名表；不传自动读 --txt 同目录 episode.md 的「专名：」；--prompt \"\" 不用提示")
     ap.add_argument("--glossary", default=str(rs.DEFAULT_GLOSSARY), help="跑步词库文件路径")
-    ap.add_argument("--chunk-sec", type=float, default=DEFAULT_CHUNK_SEC, help=f"目标分段时长秒数（默认 {DEFAULT_CHUNK_SEC:g}s）")
+    ap.add_argument("--chunk-sec", type=float, default=DEFAULT_CHUNK_SEC, help=f"目标分段时长秒数（默认 {DEFAULT_CHUNK_SEC:g}s，最小 {MIN_CHUNK_SEC:g}s）")
     ap.add_argument("--bitrate", default=DEFAULT_BITRATE, help=f"分段 mp3 码率（默认 {DEFAULT_BITRATE}）")
     ap.add_argument("-j", "--jobs", type=int, default=DEFAULT_JOBS, help=f"并发 AGY 分段数（默认 {DEFAULT_JOBS}）")
     ap.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS, help=f"偏长行提醒阈值（默认 {DEFAULT_MAX_CHARS} 字）")
@@ -537,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--agy-bin", default="agy", help="agy 可执行文件路径（默认 agy）")
     ap.add_argument("--allow-any-model", action="store_true", help="跳过 Gemini 模型名检查")
     ap.add_argument("--force", action="store_true", help="txt 已存在也覆盖（默认拒绝，防止冲掉人手改的字）")
-    ap.add_argument("--dry-run", action="store_true", help="只切音频分片并打印计划，不调用 agy")
+    ap.add_argument("--dry-run", action="store_true", help="只计算切分计划并打印（不写 chunks、不调用 agy）")
     args = ap.parse_args(argv)
 
     media_dir = _media_dir_from_audio(Path(args.audio))
