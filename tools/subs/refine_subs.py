@@ -430,7 +430,14 @@ def check_pinyin_lock(
         elif tag == "insert":
             reason, sev = "疑似增字", "block"
         else:  # replace
-            if is_number_equiv(old_seg, new_seg):
+            if is_number_equiv(old_seg, new_seg) or (
+                old_seg == "点"
+                and new_seg == "."
+                and i1 > 0
+                and i2 < len(draft_norm)
+                and draft_norm[i1 - 1].isdigit()
+                and draft_norm[i2].isdigit()
+            ):
                 reason, sev = "数字格式", "allow"
             elif _has_cjk(old_seg) and _has_cjk(new_seg):
                 py_old = to_pinyin_sets(old_seg)
@@ -450,21 +457,25 @@ def check_pinyin_lock(
                     # 不依赖机械专名表：优先按语音锚定与 Whisper 置信度降级为 warn/allow，尽量减少误拦截
                     seg_min_p = min(draft_probs[i1:i2]) if draft_probs and i2 > i1 else 1.0
                     n_py = len(py_old)
-                    if n_py == len(py_new) and n_py in (1, 2):
+                    if n_py == len(py_new) and n_py >= 1:
                         fuzzy_hits = sum(
                             1 for a, b in zip(py_old, py_new)
                             if {_fuzzy_pinyin(x) for x in a} & {_fuzzy_pinyin(y) for y in b}
                         )
                         loose_hits = sum(1 for a, b in zip(py_old, py_new) if _loose_pinyin_near(a, b))
-                        if loose_hits == n_py and fuzzy_hits == n_py - 1:
+                        if loose_hits == n_py and fuzzy_hits >= n_py - 1:
+                            # 任意长度：至多 1 字宽松音近、其余全严格近音（如 倍→配、半→漫、技术→基础、马冠塞尸→满贯赛事）
                             if seg_min_p < low_prob:
                                 reason, sev = "低置信音近纠错", "allow"
                             else:
                                 reason, sev = "音近改写（需确认）", "warn"
+                        elif n_py == 2 and loose_hits == 2:
+                            # 2 字均宽松音近（如 经历→心率、干离→概率）
+                            reason, sev = "音近改写（需确认）", "warn"
                         elif n_py == 2 and fuzzy_hits >= 1:
                             # 2 字里至少 1 字严格同/近音（如 么安→巴胺、活中→物钟），不机械依赖 episode.md
                             reason, sev = "局部同音改写（需确认）", "warn"
-                        elif seg_min_p < low_prob:
+                        elif n_py <= 3 and seg_min_p < low_prob:
                             # Whisper 自身低置信（如 老婆0.39→跑步、访问0.26→跑量、爱丽0.59→暗地）
                             reason, sev = "低置信听错改写（需确认）", "warn"
                         else:

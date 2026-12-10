@@ -174,6 +174,7 @@ def test_number_equiv_percent_oral_pace_and_decimal_guard():
         ("跑了一万米", "跑了10000米"),
         ("配速四分三十", "配速4:30"),
         ("配速五分零五", "配速5:05"),
+        ("半程21点0975已经到了", "半程21.0975已经到了"),
     ]
     for a, b in good_pairs:
         edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)])
@@ -271,6 +272,7 @@ def test_no_episode_md_avoids_false_blocks_and_filters_particle_noise():
         C(6.0, 8.0, "身体分泌多么安"),
         C(8.0, 10.0, "我最近开始疏光了"),
         C(10.0, 12.0, "半长的有氧期对亲手和运动技术有要求"),
+        C(12.0, 14.0, "大马冠塞尸平均经历178干离分布"),
     ]
     edited = [
         C(0.0, 1.0, "用的配速是八分多配"),
@@ -280,6 +282,7 @@ def test_no_episode_md_avoids_false_blocks_and_filters_particle_noise():
         C(6.0, 8.0, "身体分泌多巴胺"),
         C(8.0, 10.0, "我最近开始书荒了"),
         C(10.0, 12.0, "漫长的有氧期对新手和运动基础有要求"),
+        C(12.0, 14.0, "大满贯赛事平均心率178概率分布"),
     ]
     edits = rs.check_pinyin_lock(draft, edited, glossary=set(), words=words)
     blocked = [e for e in edits if e.severity == "block"]
