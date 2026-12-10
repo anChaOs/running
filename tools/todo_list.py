@@ -11,8 +11,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
+import os
 import re
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -167,10 +171,31 @@ def load(media_dir: Path | str) -> TodoStatus:
     return parse(path.read_text(encoding="utf-8"))
 
 
+@contextmanager
+def _todo_lock(media_dir: Path | str):
+    """串行化对 logs/todo.md 的读改写，防止字幕 / HUD / 响度并行任务互相覆盖状态。"""
+    lock_path = todo_path(media_dir).with_name(".todo.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def write(media_dir: Path | str, status: dict[str, str]) -> Path:
     path = todo_path(media_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(render(status), encoding="utf-8")
+    payload = render(status)
+    fd, tmp_name = tempfile.mkstemp(prefix=".todo.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -200,28 +225,29 @@ def mark(
     """更新一步。前置没完成就拒绝，避免把后面的门闩提前打勾。"""
     if step not in REQUIRES:
         raise ValueError(f"unknown todo step: {step}")
-    status = load(media_dir)
-    if step == "subs":
-        if state not in SUBS_STATES:
-            raise ValueError(f"bad subtitle state: {state}")
-        if state == "confirmed" and not confirmed:
-            raise ValueError("marking subs confirmed requires --confirmed")
-        if state == "stale" and status["subs"] == PENDING:
-            raise ValueError("subs cannot go stale before a draft exists")
-        new_state = state
-    else:
-        if state != DONE:
-            raise ValueError(f"{step} only moves to done")
-        new_state = DONE
-    if new_state in {DONE, "confirmed", "waiting-review", "aligned"}:
-        for need in REQUIRES[step]:
-            if not _is_done(status, need):
-                raise ValueError(f"cannot mark {step} {new_state} before {need} is done")
-        if step == "final-export" and status.get("subs") != "confirmed":
-            raise ValueError("cannot export before subtitles are confirmed")
-    _assign(status, step, new_state, now)
-    write(media_dir, status)
-    return status
+    with _todo_lock(media_dir):
+        status = load(media_dir)
+        if step == "subs":
+            if state not in SUBS_STATES:
+                raise ValueError(f"bad subtitle state: {state}")
+            if state == "confirmed" and not confirmed:
+                raise ValueError("marking subs confirmed requires --confirmed")
+            if state == "stale" and status["subs"] == PENDING:
+                raise ValueError("subs cannot go stale before a draft exists")
+            new_state = state
+        else:
+            if state != DONE:
+                raise ValueError(f"{step} only moves to done")
+            new_state = DONE
+        if new_state in {DONE, "confirmed", "waiting-review", "aligned"}:
+            for need in REQUIRES[step]:
+                if not _is_done(status, need):
+                    raise ValueError(f"cannot mark {step} {new_state} before {need} is done")
+            if step == "final-export" and status.get("subs") != "confirmed":
+                raise ValueError("cannot export before subtitles are confirmed")
+        _assign(status, step, new_state, now)
+        write(media_dir, status)
+        return status
 
 
 def clear_prep(
@@ -234,30 +260,37 @@ def clear_prep(
 
     文件还没写过就不动。本来就是 pending 的行不改时间。
     """
-    status = load(media_dir)
-    changed = False
     for key in steps:
         if key not in REQUIRES:
             raise ValueError(f"unknown todo step: {key}")
-        if status.get(key) == DONE:
-            _assign(status, key, PENDING, now)
-            changed = True
-    if changed and todo_path(media_dir).is_file():
-        write(media_dir, status)
+    if not todo_path(media_dir).is_file():
+        return
+    with _todo_lock(media_dir):
+        if not todo_path(media_dir).is_file():
+            return
+        status = load(media_dir)
+        changed = False
+        for key in steps:
+            if status.get(key) == DONE:
+                _assign(status, key, PENDING, now)
+                changed = True
+        if changed:
+            write(media_dir, status)
 
 
 def init(media_dir: Path | str, *, now: datetime | None = None) -> TodoStatus:
     """建期时建好分类目录并写一份全 pending 的清单。文件已在就不改，避免把进度打回去。"""
     media_layout.ensure_classified_dirs(media_dir)
     path = todo_path(media_dir)
-    if path.is_file():
-        return load(media_dir)
-    status = empty_status()
-    stamp = _stamp(now)
-    for key in status:
-        status.times[key] = stamp
-    write(media_dir, status)
-    return status
+    with _todo_lock(media_dir):
+        if path.is_file():
+            return load(media_dir)
+        status = empty_status()
+        stamp = _stamp(now)
+        for key in status:
+            status.times[key] = stamp
+        write(media_dir, status)
+        return status
 
 
 def assert_export_allowed(media_dir: Path | str) -> None:

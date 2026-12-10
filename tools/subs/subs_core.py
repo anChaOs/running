@@ -31,6 +31,15 @@ SR = 16000
 CUE_RE = re.compile(r"^(\d+:\d{2}:\d{2}\.\d{2})[–-](\d+:\d{2}:\d{2}\.\d{2})\s+(.*)$")
 SRT_TIME = re.compile(r"(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})")
 PUNCT = re.compile(r"[\s,，。.!！？?、；;：:·…—_\-（）()【】\[\]{}《》<>“”\"'‘’/\\~～]+")
+CN_PUNCT = re.compile(r"[，。！？、；：…]")
+BRACKETS = re.compile(r"[（(【\[].*?[）)】\]]")
+HANG_END = ("的", "一个", "一些", "了", "就", "比较", "和", "跟", "在", "把", "被", "给", "对", "很", "非常", "这个", "那个", "是")
+HANG_HEAD = ("的", "了", "里", "中的", "们", "着", "过")
+LOW_PROB_DEFAULT = 0.60
+# 数字后的单位 / 概数尾巴：不要拆到下一行（芝马期实踩：18-19|度了、2055|几）
+UNIT_TAIL_HEAD = re.compile(
+    r"^(度了|度|几|公里|千米|公斤|千克|米|分|秒|%|％|℃|°c|左右|多|来|倍)"
+)
 # 语气词：识别稿里有、定稿里常删，不当成「漏字幕」
 FILLERS = set("呃嗯额啊哦噢唉诶欸哎嘛呀")
 
@@ -145,6 +154,15 @@ def to_simplified(text: str) -> str:
 
 def norm(text: str) -> str:
     return PUNCT.sub("", to_simplified(text)).lower()
+
+
+def ends_with_number(text: str) -> bool:
+    t = re.sub(r"[，,。！？!?、；;：:\s…]+$", "", to_simplified(text).strip())
+    return bool(re.search(r"\d$", t))
+
+
+def starts_with_unit_tail(text: str) -> bool:
+    return bool(UNIT_TAIL_HEAD.match(norm(text)))
 
 
 # ---------- 专名表 / 音频 ----------

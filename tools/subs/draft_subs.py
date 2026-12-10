@@ -8,6 +8,7 @@ faster-whisper large-v3-turbo 词级时间（专名表当提示，只纠拼写�
 产物：
   <wav>.words.json        词级识别缓存（force_align / check_subs 共用）
   draft-<wav stem>.srt    原始初稿（不与成片同前缀，避免 IINA 自动挂载），不要覆盖
+  <wav>.pause.txt         带停顿秒数与低置信词标记的停顿流（供 Agent 断行纠错）
   --txt 指定的 subtitles.txt
 """
 
@@ -28,12 +29,13 @@ MIN_DUR = 1.0
 HARD_PAUSE = 0.75  # 词间停顿 > 这个：必断
 NATURAL = 0.50      # 词间停顿 ≥ 这个且前面已够 MIN_SIDE 字：直接断（停顿第一优先级）
 MIN_SIDE = 4        # 自然停顿切断时左侧至少留的字数
+PAUSE_MARK_MIN = 0.25             # 停顿流里标注 [0.xx s] 的最小间隔
+LOW_PROB_MARK = sc.LOW_PROB_DEFAULT  # 停顿流里标 {词?0.xx} 的置信度阈值
+PARA_BREAK_GAP = 1.50             # 停顿流里另起一段的静音阈值
+PARA_MAX_DUR = 25.0               # 停顿流单段最长约多少秒后遇到停顿换行
 STRONG = re.compile(r"[。！？!?…]$")
 PUNCT_ONLY = re.compile(r"^[，,。.！？!?、；;：:…\-—]+$")
-# 数字后的单位 / 概数尾巴：不要拆到下一行（芝马期实踩：18-19|度了、2055|几）
-UNIT_TAIL_HEAD = re.compile(
-    r"^(度了|度|几|公里|千米|公斤|千克|米|分|秒|%|％|℃|°c|左右|多|来|倍)"
-)
+UNIT_TAIL_HEAD = sc.UNIT_TAIL_HEAD
 # 极少数固定搭配：上一 cue 收尾 + 下一 cue 起头 应并（保守，宁少勿滥）
 COLLOC_PAIRS = (
     ("精神", "图腾"),
@@ -129,13 +131,8 @@ def split_words(words) -> list[list]:
     return merge_cut_fixes(cues)
 
 
-def _ends_with_number(text: str) -> bool:
-    t = re.sub(r"[，,。！？!?、；;：:\s…]+$", "", sc.to_simplified(text).strip())
-    return bool(re.search(r"\d$", t))
-
-
-def _starts_with_unit_tail(text: str) -> bool:
-    return bool(UNIT_TAIL_HEAD.match(sc.norm(text)))
+_ends_with_number = sc.ends_with_number
+_starts_with_unit_tail = sc.starts_with_unit_tail
 
 
 def _colloc_join(a: str, b: str) -> bool:
@@ -186,6 +183,54 @@ def _media_dir_from_audio(audio: Path) -> Path:
     return path.parent
 
 
+def format_pause_stream(tokens: list[sc.Word]) -> str:
+    """导出带词间停顿与低置信度标记的文本流，供 Agent 做语义断行与同音纠错。"""
+    header = [
+        "# 字幕停顿流（供 Agent 语义断行与同音纠错参考）",
+        "# [0.52s] = 词间停顿秒数；{词?0.42} = Whisper 低置信词（重点防听错）。",
+        "",
+    ]
+    if not tokens:
+        return "\n".join(header)
+    paras: list[str] = []
+    buf: list[str] = []
+    para_start = 0.0
+    prev: sc.Word | None = None
+
+    def flush():
+        if buf:
+            paras.append(f"[{sc.fmt_clock(para_start)}] " + "".join(buf).strip())
+            buf.clear()
+
+    for tok in tokens:
+        t = clean_word(tok.w)
+        if not t:
+            continue
+        if prev is None:
+            para_start = tok.s
+        gap = (tok.s - prev.e) if prev is not None else 0.0
+        if prev is not None and (
+            gap >= PARA_BREAK_GAP or (tok.s - para_start >= PARA_MAX_DUR and gap >= 0.35)
+        ):
+            flush()
+            para_start = tok.s
+        elif prev is not None:
+            if gap >= PAUSE_MARK_MIN:
+                buf.append(f" [{gap:.2f}s] ")
+            elif re.search(r"[A-Za-z0-9]$", clean_word(prev.w)) and re.match(r"^[A-Za-z0-9]", t):
+                buf.append(" ")
+        piece = f"{{{t}?{tok.p:.2f}}}" if (tok.p < LOW_PROB_MARK and sc.norm(t)) else t
+        buf.append(piece)
+        prev = tok
+    flush()
+    return "\n".join(header + paras) + "\n"
+
+
+def write_pause_stream(path: Path, tokens: list[sc.Word]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(format_pause_stream(tokens), encoding="utf-8")
+
+
 def _draft(args) -> int:
     txt = Path(args.txt).expanduser()
     if txt.exists() and not args.force:
@@ -194,7 +239,8 @@ def _draft(args) -> int:
     prompt = sc.resolve_prompt(args.prompt, txt)
     cache = Path(args.words_cache).expanduser() if args.words_cache else sc.default_cache(wav)
     words = sc.cached_words(wav, Path(args.model_dir).expanduser(), cache, prompt)
-    groups = split_words(to_tokens(words))
+    tokens = to_tokens(words)
+    groups = split_words(tokens)
     cues = []
     term_fixes: list[tuple[str, str]] = []
     for g in groups:
@@ -215,7 +261,9 @@ def _draft(args) -> int:
     sc.write_txt(txt, header, cues)
     draft = wav.with_name(f"draft-{wav.stem}.srt")
     sc.write_srt(draft, cues)
-    print(f"cues={len(cues)}\n写入 {txt}\n原始初稿 {draft}（不要覆盖）")
+    pause_path = wav.with_suffix(".pause.txt")
+    write_pause_stream(pause_path, tokens)
+    print(f"cues={len(cues)}\n写入 {txt}\n原始初稿 {draft}（不要覆盖）\n停顿流 {pause_path}（供 Agent 断行纠错）")
     try:
         todo_list.mark(_media_dir_from_audio(Path(args.audio)), "subs", "waiting-review")
     except ValueError as exc:

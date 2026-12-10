@@ -1,11 +1,11 @@
 ---
 name: p3-subs
-description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句）→ 初稿停下等人改字（同时并行跑 HUD 透明层与响度测量）→ force_align → check_subs → 用户确认后出 SRT 并写 plan.md 简介/抖音/标签。用户说字幕、转写、whisper、对口型、改字幕时用。没有审片清单先走 p3-assemble。
+description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（默认 gemini-4-hydrogen-medium，支持提示词自定义模型与思考级别；离线回退 faster-whisper）→ 初稿停下等人核对存疑项（同时并行跑 HUD 透明层与响度测量）→ force_align → check_subs → 用户确认后出 SRT 并写 plan.md 简介/抖音/标签。用户说字幕、转写、whisper、对口型、改字幕时用。没有审片清单先走 p3-assemble。
 ---
 
 # 字幕（忠于原句）
 
-识别稿只提供时间和草稿。**校正不是润色**：字必须跟嘴里说的走，切条只断开不改字。本步遵守 `p3-episode` 的全局协议（进度门闩、墙钟日志、不自动开播放器/编辑器）。
+识别稿只提供初稿与草稿时间。**校正不是润色**：字必须跟嘴里说的走，切条只断开不改字。本步遵守 `p3-episode` 的全局协议（进度门闩、墙钟日志、不自动开播放器/编辑器）。
 
 **读源码门槛：** 默认只调脚本看退出码；只有改算法、排错或解释切法时才读 `tools/subs/` 源码。
 
@@ -13,36 +13,39 @@ description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句�
 
 - 不要用 `talk.md` / `script.md` 估时间、改口播用词或写简介
 - 不要换一种表达、压缩口语/口头禅（「完全」「其实」「大概」等），或自己加括号注释；**用户手改加的括号注释必须原样保留**
-- 不要把一段识别起止按字数均分给多条字幕；对不上的交给 `force_align.py` 报出给人听
-- 不要用 tiny / small（只用 `large-v3-turbo`）；不要在这里烧字或修响度
-- 不要为了转写去拼 `review-preview.mp4`；没有对得上当前时间表的 wav 就停
+- 不要信任多模态 LLM 自估时间戳直接交成片；真实口型时间一律交阶段二 `force_align.py` 对齐
+- 不要用非多模态模型（如 `claude-*`）听音频；离线回退 Whisper 时不要用 tiny / small（只用 `large-v3-turbo`）；不要在这里烧字或修响度
+- 不要为了转写去拼 `review-preview.mp4`；没有对得上当前时间表的 wav / edl 就停
 
 ## 前置与依赖
 
 - 需要 `logs/program.json` 和 `YYYY-MM-DD-review-preview.edl`（缺则先 `/p3-assemble`）。对口型前必须冻结时间表（`program_edl.py freeze`，`force_align.py` 也会自动冻）。若冻后改了刀点导致 `subs_stale`，必须用对得上新表的 wav 重跑对齐。
-- 首次依赖：`.venv/bin/pip install -r tools/subs/requirements.txt`（模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
-- **先在 `episode.md` 填好 `专名：`**（顿号分隔），脚本会自动读作识别提示；不要拿它改用词。
+- 主路径依赖本机 `agy` CLI（`agy models` 可看可用 Gemini 多模态模型）；阶段二对口型依赖 `.venv/bin/pip install -r tools/subs/requirements.txt`（模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
+- **先在 `episode.md` 填好 `专名：`**（顿号分隔），脚本会自动读作防拼写听错参考；未填也不阻塞流程。
 
-## 阶段一：转写、校正与初稿停门
+## 阶段一：多模态听音频直出初稿与停门
 
-1. **转写初稿**（`--audio` 传当前时间表的 16k 单声道 wav，如 `asr/YYYY-MM-DD-run-final.wav`；不要覆盖 `asr/*.words.json` 与 `asr/draft-*.srt`）：
+1. **AGY 多模态原生听音频（主路径，默认 `gemini-4-hydrogen-medium`）**：
+   - 脚本会自动按 Silero VAD 静音空隙把音频切成 ~2.5 分钟 mp3 分段（存入 `asr/chunks/`），并发调用 `agy -p` 通过云端 Gemini 模型听音频（注意：音频分片会发往云端，如对隐私有纯本地要求请改用离线 Whisper 回退路径），直接输出忠于原句且已断行（目标 7～14 字、无中文标点）的 `episodes/YYYY-MM-DD-slug/subtitles.txt`，并生成 `asr/multimodal-report.md`（列出模型自报存疑、硬切接缝与偏长/切条提醒）。
+   - **支持通过提示词自定义模型与思考级别**：用户如果在对话里指定了模型或思考级别（例如「用 `gemini-4-neon-high` 做字幕」「换 `gemini-4-carbon-medium`」「思考级别开 `high`」），透传 `--model <模型名>` / `--effort <none|low|medium|high|xhigh|max>`；未指定时保持默认 `gemini-4-hydrogen-medium`（可用 `agy models` 查询可选 Gemini 模型）。
    ```bash
-   .venv/bin/python tools/subs/draft_subs.py \
+   .venv/bin/python tools/subs/multimodal_subs.py \
      --audio ~/Movies/running-content/YYYY-MM-DD-slug/asr/YYYY-MM-DD-run-final.wav \
      --txt episodes/YYYY-MM-DD-slug/subtitles.txt
+   # 如用户指定模型/思考级别，追加：--model <model> [--effort <level>]
    ```
    产物唯一源稿：`episodes/YYYY-MM-DD-slug/subtitles.txt`（单行格式 `0:00:00.00–0:00:02.44  正文`，横屏底栏有 HUD 严禁两行）。跑完核对 `logs/todo.md`（`subs: waiting-review`）。
-2. **最小校正**：只修正明显听错（专名、配速/心率数字、繁体残形、同音错字如 寄/计、帧/针、的/得/地、在/再、做/作、象/像）。没听清留原句或标「听不清」，绝不润色。
-3. **初稿自检切条（必做）**：读取 [split-checklist.md](references/split-checklist.md)，按 6 条易错规则逐条扫并只改切分不改字。
-4. **立刻停门 + 并行准备**：写完 `subtitles.txt` 立刻停（`assets.md` 写 `subs: waiting-review`），**不要对口型、不要写简介、不要自动打开编辑器或播放器**。同时**立刻并行启动**冻结后的 HUD 透明层与响度测量，别等字幕校验：
+   - **同时并行启动准备**：AGY 听音频走云端推理、几乎不占本机 CPU，可在启动 `multimodal_subs.py` 的同时（或完成后立刻）后台并行跑冻结后的 HUD 透明层与响度测量：
    ```bash
    .venv/bin/python tools/hud/render_running_hud.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug --prep-alpha -j 6
    .venv/bin/python tools/assemble/final_export.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug --measure-only
    ```
-   跑完核对 `logs/todo.md`（`hud-render: done`、`loudness-measure: done`，`subs` 仍为 `waiting-review`）。发给用户：
-   > 切条已按易错规则扫过。这一轮改错字和换行即可，优先动 `episodes/YYYY-MM-DD-slug/subtitles.txt`，时间先别动。要不要打开这份 txt 和审片预览？改好了直接发：
+2. **离线回退路径（仅当 `agy` 不可用或用户明确要求用 Whisper 时）**：
+   - 先用 `draft_subs.py` 跑 `faster-whisper large-v3-turbo` 出初稿与 `asr/*.pause.txt`，再参考 [split-checklist.md](references/split-checklist.md) 与 `tools/subs/running_glossary.txt` 做语义断行与极简纠错，最后跑 `refine_subs.py --draft ... --txt ... --report .../asr/review-focus.md` 过拼音锁护栏。
+3. **立刻停门交稿**：写完 `subtitles.txt` 后立刻停（`assets.md` 写 `subs: waiting-review`），**不要对口型、不要写简介、不要自动打开编辑器或播放器**。等并行准备收尾后核对 `logs/todo.md`（`hud-render: done`、`loudness-measure: done`，`subs` 仍为 `waiting-review`）。把 `asr/multimodal-report.md` 的摘要、模型存疑项、硬切接缝与全部偏长行/单字条一并发给用户，并附：
+   > 已用多模态听音频（模型：`<实际模型>`）直出并完成断行，上面列出了模型自报存疑、硬切接缝与偏长/切条提醒（可优先逐项核对）。这一轮改错字和换行即可，优先动 `episodes/YYYY-MM-DD-slug/subtitles.txt`，时间先别动。要不要打开这份 txt 和审片预览？改好了直接发：
    >
    > `改好了`
 
@@ -77,7 +80,7 @@ description: 字幕支路：faster-whisper large-v3-turbo 转写（忠于原句�
 
 ## 记日志
 
-`draft_subs.py` 自动写 `draft-subs`，`force_align.py` 自动写 `force-align`；未跑脚本的手做步骤用 `tools/log_timeline.py` 补。
+`multimodal_subs.py` 自动写 `multimodal-subs`（离线回退 `draft_subs.py` 写 `draft-subs`），`force_align.py` 自动写 `force-align`；未跑脚本的手做步骤用 `tools/log_timeline.py` 补。
 
 ## 完成后（字幕已 confirmed）
 

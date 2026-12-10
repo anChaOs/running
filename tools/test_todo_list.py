@@ -194,6 +194,25 @@ class TodoFormatTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             todo.main(["--media-dir", str(self.media), "mark", "subs", "confirmed"])
 
+    def test_concurrent_marks_do_not_clobber_each_other(self) -> None:
+        import subprocess
+
+        _through(self.media, PREFIX, at("07:00:00"))
+        script = str(Path(__file__).resolve().parent / "todo_list.py")
+        cmds = [
+            [sys.executable, script, "--media-dir", str(self.media), "mark", "subs", "waiting-review"],
+            [sys.executable, script, "--media-dir", str(self.media), "mark", "hud-render", "done"],
+            [sys.executable, script, "--media-dir", str(self.media), "mark", "loudness-measure", "done"],
+        ]
+        procs = [subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for c in cmds]
+        for p in procs:
+            out, err = p.communicate(timeout=15)
+            self.assertEqual(p.returncode, 0, (out, err))
+        status = todo.load(self.media)
+        self.assertEqual(status["subs"], "waiting-review")
+        self.assertEqual(status["hud-render"], "done")
+        self.assertEqual(status["loudness-measure"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()
