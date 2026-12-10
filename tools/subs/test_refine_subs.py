@@ -217,7 +217,7 @@ def test_glossary_anchor_blocks_synonym_polishing_and_allows_proper_nouns():
     # 1. 非同音润色与意译缩写即使命中词库也必须拦截
     bad_pairs = [
         ("今天的重点是稳住", "今天的核心是稳住"),
-        ("跑完觉得有点腿紧", "跑完觉得有点抽筋"),
+        ("跑完觉得有点腿疼", "跑完觉得有点抽筋"),
         ("半程记得吃东西", "半程记得补给"),
         ("今天跑一个慢长跑", "今天跑一个轻松跑"),
         ("赛前休息很重要", "赛前减量很重要"),
@@ -233,6 +233,10 @@ def test_glossary_anchor_blocks_synonym_polishing_and_allows_proper_nouns():
         edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)], glossary=glossary)
         assert any(e.severity == "block" for e in edits), (a, b, edits)
 
+    # 局部同音（紧=筋）不静默放行，降级到 warn 供人工确认
+    warn_edits = rs.check_pinyin_lock([C(0.0, 2.0, "跑完觉得有点腿紧")], [C(0.0, 2.0, "跑完觉得有点抽筋")], glossary=glossary)
+    assert len(warn_edits) == 1 and warn_edits[0].severity == "warn", warn_edits
+
     # 2. 生僻多字专名纠错与音译/拼写英文专名放行
     good_pairs = [
         ("感觉有点卡进树不适", "感觉有点髂胫束不适"),
@@ -245,6 +249,44 @@ def test_glossary_anchor_blocks_synonym_polishing_and_allows_proper_nouns():
     for a, b in good_pairs:
         edits = rs.check_pinyin_lock([C(0.0, 2.0, a)], [C(0.0, 2.0, b)], glossary=glossary)
         assert edits and all(e.severity == "allow" for e in edits), (a, b, edits)
+
+
+def test_no_episode_md_avoids_false_blocks_and_filters_particle_noise():
+    # 不依赖 episode.md（空词库）时，真实语音近音与低置信听错均不硬拦截（降级为 warn 或 allow）
+    words = [
+        W(0.0, 0.5, "用的配速是", p=0.95),
+        W(0.5, 1.0, "八分多倍", p=0.50),
+        W(1.0, 1.5, "老婆", p=0.39),
+        W(1.5, 2.0, "太难受了", p=0.95),
+        W(2.0, 2.5, "啊", p=0.45),
+        W(2.5, 3.0, "我家", p=0.52),
+        W(3.0, 3.3, "是", p=0.20),
+        W(3.3, 4.0, "运动员", p=0.95),
+    ]
+    draft = [
+        C(0.0, 1.0, "用的配速是八分多倍"),
+        C(1.0, 2.5, "老婆太难受了啊"),
+        C(2.5, 4.0, "我家是运动员"),
+        C(4.0, 6.0, "生活中也调整过来"),
+        C(6.0, 8.0, "身体分泌多么安"),
+        C(8.0, 10.0, "我最近开始疏光了"),
+        C(10.0, 12.0, "半长的有氧期对亲手和运动技术有要求"),
+    ]
+    edited = [
+        C(0.0, 1.0, "用的配速是八分多配"),
+        C(1.0, 2.5, "跑步太难受了啊"),
+        C(2.5, 4.0, "国家二级运动员"),
+        C(4.0, 6.0, "生物钟也调整过来"),
+        C(6.0, 8.0, "身体分泌多巴胺"),
+        C(8.0, 10.0, "我最近开始书荒了"),
+        C(10.0, 12.0, "漫长的有氧期对新手和运动基础有要求"),
+    ]
+    edits = rs.check_pinyin_lock(draft, edited, glossary=set(), words=words)
+    blocked = [e for e in edits if e.severity == "block"]
+    assert not blocked, blocked
+    # 仅含单字语气词「啊(0.45)」的低置信噪声应被过滤，不刷屏占第 4 节
+    low_rows = rs.find_low_prob_cues([C(1.0, 2.5, "跑步太难受了啊")], words, low_prob=0.60)
+    assert not low_rows, low_rows
 
 
 def test_load_glossary_merges_episode_terms():

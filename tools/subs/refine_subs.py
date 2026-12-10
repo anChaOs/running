@@ -3,12 +3,14 @@
 
 职责：
   1. 拼音锁校验：对比原始初稿（draft-*.srt）与 Agent 断行纠错后的 subtitles.txt，
-     放行同音/近音纠错、专名/跑步词库修正、数字格式统一；拦截疑似润色、非同音改写与增删字。
-  2. 审校聚焦报告：汇总「已放行修改（原→改）」「Whisper 低置信词」「偏长行与切条提醒」，
-     把人工审校从通读全篇压缩到只核对高亮条目。
+     放行同音/近音纠错、专名/跑步词库修正、数字格式统一与低置信音近纠错；
+     将单字/局部音近改写与语气词删减记为「需确认提醒」（不卡退出码）；
+     仅对疑似润色、非音近改写与增删实词做硬拦截。
+  2. 审校聚焦报告：汇总「护栏拦截」「需人工确认提醒」「已放行修改（原→改）」
+     「Whisper 低置信词」「偏长行与切条提醒」，把人工审校压缩到只核对高亮条目。
   3. 可选 `--export-pause`：直接从已有 `*.words.json` 生成带停顿/置信度标记的 `*.pause.txt`。
 
-退出码：0 = 护栏通过（无疑似润色/增删字）；1 = 护栏拦截，需先回滚或复核再交人工。
+退出码：0 = 护栏通过（无疑似润色/增删实词）；1 = 护栏拦截，需先回滚或复核再交人工。
 """
 
 from __future__ import annotations
@@ -31,6 +33,8 @@ DEFAULT_LOW_PROB = sc.LOW_PROB_DEFAULT
 BRACKETS = sc.BRACKETS
 HANG_END = sc.HANG_END
 HANG_HEAD = sc.HANG_HEAD
+# 仅由语气词/高频虚词构成的低置信片段（极少是实质听错），不刷屏占低置信表
+_LOW_PROB_NOISE = sc.FILLERS | set("的得地了呢吧吗着过")
 
 _CN_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNIT = {"十": 10, "百": 100, "千": 1000}
@@ -54,6 +58,18 @@ def _lock_norm(text: str) -> str:
     return t.replace(_KEEP_DOT, ".").replace(_KEEP_COLON, ":")
 
 
+def load_episode_terms(near_txt: Path | None = None, extra_prompt: str | None = None) -> set[str]:
+    """仅读取本期 episode.md 的「专名：」（或 --prompt）归一化集合。"""
+    prompt = sc.resolve_prompt(extra_prompt, near_txt) if near_txt else (extra_prompt or None)
+    terms: set[str] = set()
+    if prompt:
+        for t in re.split(r"[、,，;；]", prompt):
+            n = _lock_norm(t.strip())
+            if n:
+                terms.add(n)
+    return terms
+
+
 def load_glossary(glossary_path: Path | None, near_txt: Path | None = None, extra_prompt: str | None = None) -> set[str]:
     """合并固定跑步词库与该期 episode.md 的专名表，返回归一化后的词集合。"""
     terms: set[str] = set()
@@ -65,12 +81,7 @@ def load_glossary(glossary_path: Path | None, near_txt: Path | None = None, extr
             n = _lock_norm(line)
             if n:
                 terms.add(n)
-    prompt = sc.resolve_prompt(extra_prompt, near_txt) if near_txt else (extra_prompt or None)
-    if prompt:
-        for t in re.split(r"[、,，;；]", prompt):
-            n = _lock_norm(t.strip())
-            if n:
-                terms.add(n)
+    terms |= load_episode_terms(near_txt=near_txt, extra_prompt=extra_prompt)
     return terms
 
 
@@ -206,7 +217,7 @@ def _split_initial_final(py: str) -> tuple[str, str]:
 
 
 def _loose_pinyin_near(a_set: set[str], b_set: set[str]) -> bool:
-    """宽松单字音近：归一后声母相同或韵母相同（仅用于 ≥3 字词库词内部单字修正）。"""
+    """宽松单字音近：归一后声母相同或韵母相同（覆盖 b/p、g/h、q/x、zh/ch 串音）。"""
     for a in a_set:
         ia, fa = _split_initial_final(a)
         for b in b_set:
@@ -220,19 +231,27 @@ def _has_cjk(text: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", text))
 
 
-def _matched_glossary_terms(new_seg: str, edited_norm: str, j1: int, j2: int, glossary: set[str]) -> list[str]:
+def _matched_glossary_spans(
+    new_seg: str,
+    edited_norm: str,
+    j1: int,
+    j2: int,
+    glossary: set[str],
+) -> list[tuple[str, int, int]]:
+    """返回覆盖 edited_norm[j1:j2] 的词库词及相对前后缀匹配字数 (term, prefix_matched, suffix_matched)。"""
     if not glossary:
         return []
-    hits: list[str] = []
+    hits: dict[str, tuple[int, int]] = {}
     if new_seg in glossary:
-        hits.append(new_seg)
-    # 检查修改片段是否落在一个命中的词库词内部（如「亚克士→亚瑟士」的 diff 只有单字「克→瑟」）
-    win_lo = max(0, j1 - 6)
-    win_hi = min(len(edited_norm), j2 + 6)
+        hits[new_seg] = (0, 0)
+    max_t = max((len(t) for t in glossary), default=0)
+    pad = min(max(max_t, 6), 12)
+    win_lo = max(0, j1 - pad)
+    win_hi = min(len(edited_norm), j2 + pad)
     window = edited_norm[win_lo:win_hi]
     rel_lo, rel_hi = j1 - win_lo, j2 - win_lo
     for term in glossary:
-        if len(term) < 2 or term in hits:
+        if len(term) < 2:
             continue
         start = 0
         while True:
@@ -240,10 +259,18 @@ def _matched_glossary_terms(new_seg: str, edited_norm: str, j1: int, j2: int, gl
             if pos == -1:
                 break
             if pos <= rel_lo and pos + len(term) >= rel_hi:
-                hits.append(term)
+                pref = rel_lo - pos
+                suff = (pos + len(term)) - rel_hi
+                prev = hits.get(term)
+                if prev is None or (pref + suff) > (prev[0] + prev[1]):
+                    hits[term] = (pref, suff)
                 break
             start = pos + 1
-    return hits
+    return [(t, pref, suff) for t, (pref, suff) in hits.items()]
+
+
+def _matched_glossary_terms(new_seg: str, edited_norm: str, j1: int, j2: int, glossary: set[str]) -> list[str]:
+    return [t for t, _, _ in _matched_glossary_spans(new_seg, edited_norm, j1, j2, glossary)]
 
 
 def _allow_cjk_glossary_fix(
@@ -255,34 +282,54 @@ def _allow_cjk_glossary_fix(
     j1: int,
     j2: int,
     glossary: set[str],
+    episode_terms: set[str] | None = None,
 ) -> bool:
-    """方案 A 词库兜底：防止借普通词（核心/轻松跑/碳板鞋）润色逃逸，同时放行生僻专名纠错。"""
+    """方案 A 词库兜底：按完整词库词计分，放行生僻/本期专名纠错，拦截普通词润色逃逸。"""
     if abs(len(old_seg) - len(new_seg)) > 1:
         return False
-    terms = _matched_glossary_terms(new_seg, edited_norm, j1, j2, glossary)
-    if not terms:
+    spans = _matched_glossary_spans(new_seg, edited_norm, j1, j2, glossary)
+    if not spans:
         return False
-    # 1. 命中含英文/数字的专名（如混合改写里的 COROS/VO2max），仍需避免中文词库词被直接意译
-    if any(re.search(r"[A-Za-z0-9]", t) for t in terms) and old_seg not in glossary:
+    ep_terms = episode_terms or set()
+
+    # 1. 命中含英文/数字的专名（如混合改写里的 COROS/VO2max），避免中文词库词被直接意译
+    if any(re.search(r"[A-Za-z0-9]", t) for t, _, _ in spans) and old_seg not in glossary:
         return True
-    # 2. ≥3 字多字词库词内部仅改动 1 个字（其余 ≥2 字原样对上），且该字宽松音近（如「亚克士→亚瑟士」「法特拉克→法特莱克」）
-    #    拦截「慢长跑→轻松跑」「赛前休息→赛前减量」「最小心率→最大心率」「减跑量→堆跑量」
-    if (
-        len(old_seg) == 1
-        and len(new_seg) == 1
-        and len(py_old) == 1
-        and len(py_new) == 1
-        and any(len(t) >= 3 for t in terms)
-        and _loose_pinyin_near(py_old[0], py_new[0])
-    ):
+
+    # 2. 本期 episode.md 明确列出的 ≥4 字长专名（如「国家二级运动员」），且已有 ≥1 字原样对上
+    if any(t in ep_terms and len(t) >= 4 and (pref + suff) >= 1 for t, pref, suff in spans):
         return True
-    # 3. 整体替换的纯中文专名：至少有 ≥2 个字且过半位置近音命中（如「卡进树→髂胫束」2/3 命中，拦截「重点→核心」「腿紧→抽筋」）
+
     n_pair = min(len(py_old), len(py_new))
-    fuzzy_hits = sum(
+    diff_fuzzy = sum(
         1 for a, b in zip(py_old, py_new)
         if {_fuzzy_pinyin(x) for x in a} & {_fuzzy_pinyin(y) for y in b}
     )
-    return fuzzy_hits >= max(2, (n_pair + 1) // 2)
+    diff_loose = sum(1 for a, b in zip(py_old, py_new) if _loose_pinyin_near(a, b))
+
+    for term, pref, suff in spans:
+        matched_exact = pref + suff
+        # 3. ≥3 字多字词库词内部仅改动 1 个字（其余 ≥2 字原样对上），且该字宽松音近
+        #    放行「亚克士→亚瑟士」「法特拉克→法特莱克」，拦截「最小心率→最大心率」「减跑量→堆跑量」
+        if (
+            len(term) >= 3
+            and len(old_seg) == 1
+            and len(new_seg) == 1
+            and matched_exact >= 2
+            and diff_loose >= 1
+        ):
+            return True
+        # 4. ≥3 字词库词（含部分字已原样对上的情况，如「生活中→生物钟」「多么安→多巴胺」「卡进树→髂胫束」）：
+        #    完整词内（已对上字 + 改动处严格近音字）过半且 ≥2，且改动处自身至少有 1 字严格近音
+        #    拦截「慢长跑→轻松跑」「赛前休息→赛前减量」「普通鞋→碳板鞋」（改动处 0 字近音）
+        if len(term) >= 3 and diff_fuzzy >= 1 and (matched_exact + diff_fuzzy) >= max(2, (len(term) + 1) // 2):
+            return True
+        # 5. 2 字词库词（如「疏光→书荒」）：1 字严格近音 + 另 1 字宽松音近
+        #    拦截「重点→核心」（0 近音）、「腿紧→抽筋」（tui/chou 非音近）
+        if len(term) == 2 and n_pair == 2 and len(old_seg) == 2 and len(new_seg) == 2:
+            if diff_fuzzy >= 1 and diff_loose == 2:
+                return True
+    return False
 
 
 def _allow_non_cjk_glossary_fix(
@@ -308,6 +355,24 @@ def _allow_non_cjk_glossary_fix(
     return abs(len(old_seg) - len(new_seg)) <= 3 and len(old_seg) <= max(len(new_seg) * 2, 4)
 
 
+def _draft_char_probs(draft_norm: str, words: list[sc.Word] | None) -> list[float] | None:
+    """把 words.json 的词级置信度映射到 draft_norm 的每个字符，用于低置信音近纠错放行。"""
+    if not words or not draft_norm:
+        return None
+    asr = sc.words_to_chars(words)
+    asr_str = "".join(c.ch for c in asr)
+    if not asr_str:
+        return None
+    probs = [1.0] * len(draft_norm)
+    sm = SequenceMatcher(a=draft_norm, b=asr_str, autojunk=False)
+    for blk in sm.get_matching_blocks():
+        if blk.size == 0:
+            continue
+        for k in range(blk.size):
+            probs[blk.a + k] = asr[blk.b + k].p
+    return probs
+
+
 @dataclass
 class EditItem:
     tag: str
@@ -324,6 +389,10 @@ def check_pinyin_lock(
     draft_cues: list[sc.Cue],
     edited_cues: list[sc.Cue],
     glossary: set[str] | None = None,
+    *,
+    episode_terms: set[str] | None = None,
+    words: list[sc.Word] | None = None,
+    low_prob: float = DEFAULT_LOW_PROB,
 ) -> list[EditItem]:
     """对比初稿与改稿的去空格文本，用拼音锁分类每一处改动。"""
     glossary = glossary or set()
@@ -335,6 +404,7 @@ def check_pinyin_lock(
             edited_chars.append(ch)
             owner.append(idx)
     edited_norm = "".join(edited_chars)
+    draft_probs = _draft_char_probs(draft_norm, words)
 
     to_pinyin_sets = _get_pinyin_sets()
     sm = SequenceMatcher(a=draft_norm, b=edited_norm, autojunk=False)
@@ -372,10 +442,38 @@ def check_pinyin_lock(
                     for a, b in zip(py_old, py_new)
                 ):
                     reason, sev = "近音纠错", "allow"
-                elif _allow_cjk_glossary_fix(old_seg, new_seg, py_old, py_new, edited_norm, j1, j2, glossary):
+                elif _allow_cjk_glossary_fix(
+                    old_seg, new_seg, py_old, py_new, edited_norm, j1, j2, glossary, episode_terms=episode_terms
+                ):
                     reason, sev = "专名/词库纠错", "allow"
                 else:
-                    reason, sev = "疑似润色/非同音改写", "block"
+                    # 不依赖机械专名表：优先按语音锚定与 Whisper 置信度降级为 warn/allow，尽量减少误拦截
+                    seg_min_p = min(draft_probs[i1:i2]) if draft_probs and i2 > i1 else 1.0
+                    n_py = len(py_old)
+                    if n_py == len(py_new) and n_py in (1, 2):
+                        fuzzy_hits = sum(
+                            1 for a, b in zip(py_old, py_new)
+                            if {_fuzzy_pinyin(x) for x in a} & {_fuzzy_pinyin(y) for y in b}
+                        )
+                        loose_hits = sum(1 for a, b in zip(py_old, py_new) if _loose_pinyin_near(a, b))
+                        if loose_hits == n_py and fuzzy_hits == n_py - 1:
+                            if seg_min_p < low_prob:
+                                reason, sev = "低置信音近纠错", "allow"
+                            else:
+                                reason, sev = "音近改写（需确认）", "warn"
+                        elif n_py == 2 and fuzzy_hits >= 1:
+                            # 2 字里至少 1 字严格同/近音（如 么安→巴胺、活中→物钟），不机械依赖 episode.md
+                            reason, sev = "局部同音改写（需确认）", "warn"
+                        elif seg_min_p < low_prob:
+                            # Whisper 自身低置信（如 老婆0.39→跑步、访问0.26→跑量、爱丽0.59→暗地）
+                            reason, sev = "低置信听错改写（需确认）", "warn"
+                        else:
+                            reason, sev = "疑似润色/非同音改写", "block"
+                    elif seg_min_p < low_prob and max(len(old_seg), len(new_seg)) <= 3 and abs(len(old_seg) - len(new_seg)) <= 1:
+                        # Whisper 低置信处允许 1↔2 / 2↔3 字短听错修正（如 是0.20→二级、之位0.11→无所谓），交人确认
+                        reason, sev = "低置信听错改写（需确认）", "warn"
+                    else:
+                        reason, sev = "疑似润色/非同音改写", "block"
             elif _allow_non_cjk_glossary_fix(old_seg, new_seg, edited_norm, j1, j2, glossary):
                 reason, sev = "专名/词库纠错", "allow"
             else:
@@ -393,7 +491,7 @@ def find_low_prob_cues(
     _asr: list[sc.AsrChar] | None = None,
     _spans: list[sc.Span] | None = None,
 ) -> list[dict]:
-    """把 words.json 里的低置信度词映射回改后的每一条字幕。"""
+    """把 words.json 里「尚未被修改」的低置信度实词映射回改后的每一条字幕。"""
     if not words or not edited_cues:
         return []
     asr = _asr if _asr is not None else sc.words_to_chars(words)
@@ -402,39 +500,41 @@ def find_low_prob_cues(
     for i, (c, sp) in enumerate(zip(edited_cues, spans), 1):
         if not sp.asr_idx:
             continue
-        # 锚定区间紧凑时补扫首尾锚点间的孤立单字，避免单字低置信词夹在改字中间被跳过
-        lo_k, hi_k = sp.asr_idx[0], sp.asr_idx[-1]
-        if hi_k - lo_k <= len(sc.norm(c.text)) + 4:
-            scan_idx = range(lo_k, hi_k + 1)
-        else:
-            scan_idx = sp.asr_idx
         low_runs: list[str] = []
         run_chars: list[str] = []
         run_min = 1.0
+        run_start: float | None = None
         first_low_s: float | None = None
         prev_k = -2
-        for k in scan_idx:
+
+        def _flush_run():
+            nonlocal run_chars, run_min, run_start, first_low_s
+            if run_chars:
+                # 仅由单字语气词/助词构成的噪声（如「啊(0.47)」「的(0.48)」）不刷屏
+                if not (len(run_chars) == 1 and run_chars[0] in _LOW_PROB_NOISE):
+                    low_runs.append(f"{''.join(run_chars)}({run_min:.2f})")
+                    if first_low_s is None and run_start is not None:
+                        first_low_s = run_start
+                run_chars = []
+                run_min = 1.0
+                run_start = None
+
+        for k in sp.asr_idx:
             ch = asr[k]
             if ch.p < low_prob:
-                if first_low_s is None:
-                    first_low_s = ch.s
                 if k == prev_k + 1:
                     run_chars.append(ch.ch)
                     run_min = min(run_min, ch.p)
                 else:
-                    if run_chars:
-                        low_runs.append(f"{''.join(run_chars)}({run_min:.2f})")
+                    _flush_run()
                     run_chars = [ch.ch]
                     run_min = ch.p
+                    run_start = ch.s
                 prev_k = k
             else:
-                if run_chars:
-                    low_runs.append(f"{''.join(run_chars)}({run_min:.2f})")
-                    run_chars = []
-                    run_min = 1.0
+                _flush_run()
                 prev_k = -2
-        if run_chars:
-            low_runs.append(f"{''.join(run_chars)}({run_min:.2f})")
+        _flush_run()
         if low_runs:
             rows.append({
                 "i": i,
@@ -515,7 +615,7 @@ def render_report(
     lines: list[str] = [
         f"# 字幕审校聚焦报告：{txt_name}",
         (
-            f"共 {n_cues} 条｜护栏拦截 **{len(blocked)}** 处｜语气词提醒 {len(warned)} 处｜"
+            f"共 {n_cues} 条｜护栏拦截 **{len(blocked)}** 处｜需确认提醒 {len(warned)} 处｜"
             f"已放行纠错 {len(allowed)} 处｜低置信行 {len(low_prob_rows)} 条｜切条/长度提醒 {len(hygiene_rows)} 条"
         ),
     ]
@@ -530,13 +630,13 @@ def render_report(
             lines.append(f"| … | | 另有 {len(blocked) - max_rows} 处 | | |")
 
     if warned:
-        lines.append(f"\n## 2. 语气词删减提醒（{len(warned)}）")
-        lines.append("| # | 时间 | 删去 | 当前字幕 |")
-        lines.append("| --- | --- | --- | --- |")
+        lines.append(f"\n## 2. 需人工快速确认（{len(warned)}，音近改写/语气词删减）")
+        lines.append("| # | 时间 | 原文 → 改后 | 原因 | 当前字幕 |")
+        lines.append("| --- | --- | --- | --- | --- |")
         for e in warned[:max_rows]:
-            lines.append(f"| {e.cue_i} | {sc.fmt_clock(e.start)} | `{_esc(e.old)}` | {_esc(e.cue_text)} |")
+            lines.append(f"| {e.cue_i} | {sc.fmt_clock(e.start)} | `{_esc(e.old or '∅')}` → `{_esc(e.new or '∅')}` | {e.reason} | {_esc(e.cue_text)} |")
         if len(warned) > max_rows:
-            lines.append(f"| … | | 另有 {len(warned) - max_rows} 处 | |")
+            lines.append(f"| … | | 另有 {len(warned) - max_rows} 处 | | |")
 
     if allowed:
         lines.append(f"\n## 3. 已放行的自动纠错（{len(allowed)}，快速扫一眼即可）")
@@ -566,9 +666,9 @@ def render_report(
             lines.append(f"| … | | | 另有 {len(hygiene_rows) - max_rows} 条 | |")
 
     if blocked:
-        lines.append("\n结论：护栏未通过（存在非同音改写或增删字）。请先回滚润色/补回漏字，再重跑校验。")
+        lines.append("\n结论：护栏未通过（存在非音近改写或增删实词）。请先回滚润色/补回漏字，再重跑校验。")
     else:
-        lines.append("\n结论：护栏通过（零疑似润色/增删字）。可交人工按上述高亮项快速复核。")
+        lines.append("\n结论：护栏通过（零疑似润色/增删实词）。可交人工按上述高亮项快速复核。")
     return "\n".join(lines) + "\n"
 
 
@@ -606,10 +706,6 @@ def main() -> int:
     draft_cues = sc.load_any(draft_path)
     edited_cues = sc.load_any(txt_path)
 
-    glossary_path = Path(args.glossary).expanduser() if args.glossary else None
-    glossary = load_glossary(glossary_path, near_txt=txt_path, extra_prompt=args.prompt)
-    edits = check_pinyin_lock(draft_cues, edited_cues, glossary=glossary)
-
     if args.words:
         words_path = Path(args.words).expanduser()
         if not words_path.is_file():
@@ -618,6 +714,18 @@ def main() -> int:
         words_path = _infer_words_path(draft_path)
 
     words = load_words_json(words_path) if words_path and words_path.is_file() else []
+    glossary_path = Path(args.glossary).expanduser() if args.glossary else None
+    ep_terms = load_episode_terms(near_txt=txt_path, extra_prompt=args.prompt)
+    glossary = load_glossary(glossary_path) | ep_terms
+    edits = check_pinyin_lock(
+        draft_cues,
+        edited_cues,
+        glossary=glossary,
+        episode_terms=ep_terms,
+        words=words,
+        low_prob=args.low_prob,
+    )
+
     asr = sc.words_to_chars(words) if words else None
     spans = sc.align_chars([c.text for c in edited_cues], asr) if asr else None
     low_prob_rows = find_low_prob_cues(edited_cues, words, low_prob=args.low_prob, _asr=asr, _spans=spans) if words else []
