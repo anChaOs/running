@@ -40,6 +40,20 @@ description: 把本期 upload/ 成片经 GCS（默认）或 Google Drive（手�
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 ```
 
+### 与 `/p3-bilibili` 并行上传（共用 GCS 暂存，只传一次视频）
+
+1. 先触发 YouTube 并保留暂存（防止 YouTube 先跑完删掉 `video.mp4` 导致 B 站竞态失败）：
+   ```bash
+   .venv/bin/python tools/publish/youtube_cloud.py upload \
+     --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
+     --keep-staging
+   ```
+2. YouTube 触发后立刻执行 `bilibili_cloud.py upload`（按 SHA-256 自动秒级复用同一份 `staging/<slug>/video.mp4`）。
+3. 两条 `result` 均返回成功后，清理 GCS 暂存目录：
+   ```bash
+   gcloud storage rm -r gs://<bucket>/staging/YYYY-MM-DD-slug/
+   ```
+
 ### 手动切换：Google Drive + Cloud Run Job
 
 ```bash

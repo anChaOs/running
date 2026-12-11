@@ -24,11 +24,11 @@ description: 用 tools/publish/bilibili_cloud.py 经 GCS + 东京 SSH（默认 a
 默认按 `~/.bili-cloud/config.json` 走 `ssh`（`aliyun_jp` + `-l qn`，首次部署见 `tools/publish/cloud_bili/deploy_ssh.sh`；备用 Cloud Run `us-west1` + `-l ws` 见 `deploy.sh`）：
 
 ```bash
-# 1. 触发投稿（YouTube 已传 GCS 时自动复用 video.mp4，触发后可合盖）
+# 1. 触发投稿（双平台并行时先跑 youtube_cloud.py upload --keep-staging，再跑本命令按 SHA-256 复用 video.mp4，触发后可合盖）
 .venv/bin/python tools/publish/bilibili_cloud.py upload \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 
-# 2. 取回 BV 并标 bilibili: done
+# 2. 取回 BV 并标 bilibili: done（双平台 result 均成功后，用 gcloud storage rm -r 清理 staging/<slug>/）
 .venv/bin/python tools/publish/bilibili_cloud.py result \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 
