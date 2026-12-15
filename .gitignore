@@ -14,3 +14,5 @@ __pycache__/
 # 只忽略这个文件名，其它 .srt / .ass 仍可跟踪。
 episodes/*/subtitles.srt
 episodes/*/subtitles.ass
+
+.worktrees/
