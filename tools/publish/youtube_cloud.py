@@ -22,12 +22,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import log_timeline  # noqa: E402
+import stage_gcs  # noqa: E402
 import todo_list  # noqa: E402
 from _google_common import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
@@ -41,6 +43,8 @@ from _google_common import (  # noqa: E402
 )
 
 DRIVE_LEAVES = ("我的云端硬盘", "My Drive")
+RUN_RECORD = "youtube-upload-run.json"
+_EXEC_NAME_RE = re.compile(r"Execution \[([^\]]+)\]|executions/([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
 def load_cloud_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -216,6 +220,109 @@ def build_execute_cmd(
     return cmd
 
 
+def youtube_inflight(media_dir: Path) -> bool:
+    """True when timeline has a START youtube-upload that no later END/FAIL closed."""
+    path = Path(media_dir) / "logs" / "timeline.txt"
+    if not path.is_file():
+        return False
+    return log_timeline.unmatched_start(path.read_text(encoding="utf-8"), "youtube-upload") is not None
+
+
+def refuse_duplicate_upload(media_dir: Path, force: bool) -> None:
+    if force:
+        return
+    status = todo_list.load(media_dir)
+    if status.get("youtube") == "done":
+        raise SystemExit("logs/todo.md youtube is already done; pass --force to override")
+    if youtube_inflight(media_dir):
+        raise SystemExit(
+            "logs/timeline.txt has START youtube-upload without END/FAIL; pass --force to override"
+        )
+
+
+def write_run_record(
+    media_dir: Path,
+    *,
+    slug: str,
+    started_at: str,
+    execution_name: str = "",
+) -> Path:
+    path = Path(media_dir) / "logs" / RUN_RECORD
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "slug": slug,
+        "started_at": started_at,
+        "execution_name": execution_name,
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def read_run_record(media_dir: Path) -> dict[str, Any]:
+    path = Path(media_dir) / "logs" / RUN_RECORD
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_execution_name(output: str) -> str:
+    m = _EXEC_NAME_RE.search(output or "")
+    if not m:
+        return ""
+    return (m.group(1) or m.group(2) or "").strip()
+
+
+def check_execution_status(
+    gcloud: str,
+    *,
+    execution_name: str,
+    project: str,
+    region: str,
+) -> tuple[str, str]:
+    """Return ('running'|'succeeded'|'failed'|'unknown', detail) for a Cloud Run execution."""
+    if not execution_name or not project:
+        return "unknown", ""
+    proc = subprocess.run(
+        [
+            gcloud,
+            "run",
+            "jobs",
+            "executions",
+            "describe",
+            execution_name,
+            "--project",
+            project,
+            "--region",
+            region,
+            "--format=json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return "unknown", ""
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return "unknown", ""
+    conditions = (data.get("status") or {}).get("conditions") or []
+    for cond in conditions:
+        if cond.get("type") == "Completed":
+            st = str(cond.get("status") or "").lower()
+            msg = str(cond.get("message") or cond.get("reason") or "").strip()
+            if st == "true":
+                return "succeeded", msg
+            if st == "false":
+                return "failed", msg or "Cloud Run execution failed"
+            return "running", msg
+    return "running", ""
+
+
 def stage_to_gcs(
     gcloud: str,
     bucket: str,
@@ -226,29 +333,70 @@ def stage_to_gcs(
     srt_path: Path | None,
     *,
     dry_run: bool,
-) -> None:
+    require_staged: bool = False,
+    metadata_only: bool = False,
+) -> bool:
+    """Upload YouTube metadata.json (and shared assets unless already staged in GCS).
+
+    Returns True when remote video.mp4 was reused without re-uploading.
+    """
     prefix = f"gs://{bucket}/staging/{slug}"
+    video_dst = f"{prefix}/video.mp4"
+    reused_video = False
+    manifest: dict[str, Any] | None = None
+
+    if not dry_run:
+        matched, existing_size, manifest = stage_gcs.check_staged_video(
+            gcloud,
+            bucket,
+            slug,
+            expected_bytes=int(meta["video_bytes"]),
+            expected_sha256=str(meta.get("sha256") or ""),
+        )
+        if matched:
+            reused_video = True
+            print(
+                f"[gcs] Reusing existing {video_dst} ({existing_size} bytes, sha256 matches)",
+                flush=True,
+            )
+        elif require_staged:
+            raise RuntimeError(
+                f"GCS staging video not ready at {video_dst} "
+                f"(remote_size={existing_size}, expected={meta['video_bytes']}). "
+                f"Run stage_gcs.py upload first or pass --stage."
+            )
+        elif existing_size is not None:
+            print(
+                f"[gcs] Not reusing {video_dst}: size or sha256 does not match the local video",
+                flush=True,
+            )
+
+    skip_shared_media = metadata_only or (
+        reused_video
+        and isinstance(manifest, dict)
+        and bool(manifest.get("gcs_cover_16x9_object"))
+        and (srt_path is None or bool(manifest.get("gcs_srt_object")))
+    )
+
     with tempfile.TemporaryDirectory(prefix="yt-meta-") as tmp:
         meta_path = Path(tmp) / "metadata.json"
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        transfers = [
-            (video_path, f"{prefix}/video.mp4"),
-            (cover_path, f"{prefix}/cover-16x9.jpg"),
-            (meta_path, f"{prefix}/metadata.json"),
-        ]
-        if srt_path:
-            transfers.append((srt_path, f"{prefix}/subtitles.srt"))
-        # Cap GCS parallel composite uploads to 4x2 streams and 20M chunks so
-        # proxy nodes (~100ms RTT) saturate bandwidth without stalling at 0B.
-        gcs_env = os.environ.copy()
-        gcs_env.setdefault("CLOUDSDK_STORAGE_PROCESS_COUNT", "4")
-        gcs_env.setdefault("CLOUDSDK_STORAGE_THREAD_COUNT", "2")
-        gcs_env.setdefault("CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_COMPONENT_SIZE", "20M")
+        transfers: list[tuple[Path, str]] = []
+        if not reused_video and not metadata_only:
+            transfers.append((video_path, video_dst))
+        if not skip_shared_media:
+            transfers.append((cover_path, f"{prefix}/cover-16x9.jpg"))
+            if srt_path:
+                transfers.append((srt_path, f"{prefix}/subtitles.srt"))
+        transfers.append((meta_path, f"{prefix}/metadata.json"))
+
+        gcs_env = stage_gcs.gcs_transfer_env()
         for src, dst in transfers:
             cmd = [gcloud, "storage", "cp", str(src), dst]
             print(f"[gcs] $ {' '.join(cmd)}", flush=True)
             if not dry_run:
                 subprocess.run(cmd, check=True, env=gcs_env)
+    return reused_video
 
 
 def stage_to_drive(
@@ -361,7 +509,12 @@ def fetch_drive_result(token_path: Path, drive_root_name: str, slug: str) -> dic
     return json.loads(drive_download_bytes(drive, res_file["id"]).decode("utf-8"))
 
 
-def record_upload_result(media_dir: Path, result: dict[str, Any]) -> Path:
+def record_upload_result(
+    media_dir: Path,
+    result: dict[str, Any],
+    *,
+    close_inflight: bool = False,
+) -> Path:
     """Write result JSON to logs/youtube-upload-result.json and mark timeline + todo idempotently."""
     out_log = media_dir / "logs" / "youtube-upload-result.json"
     out_log.parent.mkdir(parents=True, exist_ok=True)
@@ -370,18 +523,21 @@ def record_upload_result(media_dir: Path, result: dict[str, Any]) -> Path:
     url = result.get("url", "")
     if url:
         status = todo_list.load(media_dir)
+        timeline_path = media_dir / "logs" / "timeline.txt"
+        existing_tl = timeline_path.read_text(encoding="utf-8") if timeline_path.is_file() else ""
         if status.get("youtube") != "done":
-            timeline_path = media_dir / "logs" / "timeline.txt"
-            existing_tl = timeline_path.read_text(encoding="utf-8") if timeline_path.is_file() else ""
             if log_timeline.unmatched_start(existing_tl, "youtube-upload"):
                 log_timeline.end(media_dir, "youtube-upload", note=f"{url} ({result.get('source', 'cloud')})")
             todo_list.mark(media_dir, "youtube", "done")
+        elif close_inflight and log_timeline.unmatched_start(existing_tl, "youtube-upload"):
+            log_timeline.end(media_dir, "youtube-upload", note=f"{url} ({result.get('source', 'cloud')})")
     return out_log
 
 
 def cmd_upload(args: argparse.Namespace) -> int:
     media_dir = Path(args.media_dir).expanduser().resolve()
     slug = media_dir.name
+    refuse_duplicate_upload(media_dir, getattr(args, "force", False))
     episode_dir = Path(args.episode_dir).expanduser().resolve() if args.episode_dir else Path("episodes") / slug
 
     cfg = load_cloud_config(Path(args.config).expanduser())
@@ -391,6 +547,12 @@ def cmd_upload(args: argparse.Namespace) -> int:
     job = args.job or cfg.get("job") or "running-yt-upload"
     drive_root = args.drive_root or cfg.get("drive_root") or "跑步成片"
     source = args.source or cfg.get("default_source") or "gcs"
+    keep_staging = (
+        args.keep_staging
+        if args.keep_staging is not None
+        else (source == "gcs")
+    )
+    auto_stage = bool(getattr(args, "stage", False))
 
     if not project:
         raise SystemExit("Missing GCP project. Run tools/publish/cloud_yt/deploy.sh first or pass --project.")
@@ -405,7 +567,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
     meta, video_path, cover_path, srt_path = build_metadata(
         media_dir, episode_dir, privacy=args.privacy
     )
-    gcloud = find_gcloud()
+    gcloud = "gcloud" if args.dry_run else find_gcloud()
 
     print(f"Slug    : {slug}")
     print(f"Source  : {source} (default=gcs; switchable via --source gcs|drive)")
@@ -414,17 +576,41 @@ def cmd_upload(args: argparse.Namespace) -> int:
     print(f"Tags    : {', '.join(meta['tags'])}")
 
     if source == "gcs":
-        if not args.dry_run:
-            log_timeline.start(media_dir, "drive-stage")
-        try:
-            stage_to_gcs(gcloud, bucket, slug, meta, video_path, cover_path, srt_path, dry_run=args.dry_run)
-        except Exception as exc:
-            if not args.dry_run:
-                log_timeline.fail(media_dir, "drive-stage", note=f"gcs stage failed: {exc}")
-            raise
-        if not args.dry_run:
-            log_timeline.end(media_dir, "drive-stage", note=f"gcs gs://{bucket}/staging/{slug}/")
-            todo_list.mark(media_dir, "drive", "done")
+        if auto_stage:
+            stage_gcs.stage_episode(
+                media_dir,
+                bucket=bucket,
+                gcloud=gcloud,
+                force=bool(getattr(args, "force", False)),
+                dry_run=args.dry_run,
+            )
+            stage_to_gcs(
+                gcloud,
+                bucket,
+                slug,
+                meta,
+                video_path,
+                cover_path,
+                srt_path,
+                dry_run=args.dry_run,
+                require_staged=not args.dry_run,
+                metadata_only=True,
+            )
+        else:
+            stage_to_gcs(
+                gcloud,
+                bucket,
+                slug,
+                meta,
+                video_path,
+                cover_path,
+                srt_path,
+                dry_run=args.dry_run,
+                require_staged=not args.dry_run,
+                metadata_only=args.dry_run,
+            )
+            if not args.dry_run and todo_list.load(media_dir).get("drive") != "done":
+                todo_list.mark(media_dir, "drive", "done")
     else:
         _ep_drive, reused = stage_to_drive(
             media_dir, slug, drive_root, meta, video_path, cover_path, srt_path, dry_run=args.dry_run
@@ -447,17 +633,29 @@ def cmd_upload(args: argparse.Namespace) -> int:
         bucket=bucket,
         drive_root=drive_root,
         wait=args.wait,
-        keep_staging=args.keep_staging,
+        keep_staging=keep_staging,
     )
     print(f"[cloud-run] $ {' '.join(exec_cmd)}", flush=True)
     if args.dry_run:
         return 0
 
+    started_at = datetime.now(timezone.utc).isoformat()
+    # Persist started_at BEFORE launching Cloud Run so even an interrupted trigger
+    # prevents stale pre-run result JSON from being mistaken for this run.
+    write_run_record(media_dir, slug=slug, started_at=started_at, execution_name="")
     log_timeline.start(media_dir, "youtube-upload")
-    proc = subprocess.run(exec_cmd)
+    proc = subprocess.run(exec_cmd, capture_output=True, text=True)
+    if proc.stdout:
+        print(proc.stdout, end="", flush=True)
+    if proc.stderr:
+        print(proc.stderr, end="", file=sys.stderr, flush=True)
     if proc.returncode != 0:
         log_timeline.fail(media_dir, "youtube-upload", rc=proc.returncode, note=f"cloud run execute failed ({source})")
         return proc.returncode
+
+    exec_name = parse_execution_name((proc.stdout or "") + "\n" + (proc.stderr or ""))
+    if exec_name:
+        write_run_record(media_dir, slug=slug, started_at=started_at, execution_name=exec_name)
 
     if args.wait:
         return cmd_result(args)
@@ -465,10 +663,139 @@ def cmd_upload(args: argparse.Namespace) -> int:
     print(
         "\nCloud Run Job triggered asynchronously! You can safely close/sleep your Mac now.\n"
         f"Check result later with:\n"
-        f"  .venv/bin/python tools/publish/youtube_cloud.py result --media-dir {media_dir}",
+        f"  python tools/publish/youtube_cloud.py result --media-dir {media_dir}",
         flush=True,
     )
     return 0
+
+
+def _parse_utc_timestamp(raw: str) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _result_is_stale(media_dir: Path, result: dict[str, Any]) -> bool:
+    """Return True if a run record exists and the result predates (or lacks) finished_at."""
+    rec = read_run_record(media_dir)
+    started_raw = str(rec.get("started_at") or "").strip()
+    if not started_raw:
+        return False
+    started_dt = _parse_utc_timestamp(started_raw)
+    if started_dt is None:
+        return False
+    finished_dt = _parse_utc_timestamp(str(result.get("finished_at") or ""))
+    if finished_dt is None:
+        return True
+    return finished_dt < started_dt
+
+
+def _load_gcs_result(gcloud: str, bucket: str, slug: str) -> tuple[str, dict[str, Any] | None, str]:
+    result_uri = f"gs://{bucket}/results/{slug}.json"
+    proc = subprocess.run(
+        [gcloud, "storage", "cat", result_uri],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return "missing", None, ""
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return "invalid", None, f"Corrupt JSON at {result_uri}: {exc}"
+    if not isinstance(data, dict):
+        return "invalid", None, f"Unexpected JSON payload at {result_uri}"
+    return "found", data, ""
+
+
+def _validate_yt_result(
+    media_dir: Path,
+    result: dict[str, Any],
+    *,
+    check_stale: bool,
+) -> tuple[str, dict[str, Any] | None, str]:
+    slug = media_dir.name
+    got_slug = str(result.get("slug") or "").strip()
+    if got_slug and got_slug != slug:
+        return "invalid", result, f"Result slug mismatch: expected {slug}, got {got_slug!r}"
+    if check_stale and _result_is_stale(media_dir, result):
+        return "pending", None, "stale YouTube result from earlier run"
+    if str(result.get("status") or "").lower() == "error":
+        err = str(result.get("error") or "youtube upload failed")
+        return "error", result, err
+    url = str(result.get("url") or "").strip()
+    if not url:
+        return "invalid", result, "YouTube result missing url"
+    return "ok", result, url
+
+
+def fetch_result_once(
+    media_dir: Path,
+    *,
+    gcloud: str,
+    bucket: str,
+    drive_root: str,
+    token_file: Path,
+    source: str | None = None,
+    check_stale: bool = False,
+) -> tuple[str, dict[str, Any] | None, str]:
+    """Fetch and validate YouTube upload result once without printing diagnostics.
+
+    Returns (state, payload_or_None, detail):
+      - ('ok', payload, url)        valid completed upload
+      - ('error', payload, err)     remote reported error
+      - ('invalid', payload, msg)   corrupt JSON, slug mismatch, or missing url
+      - ('pending', None, reason)   not ready yet or stale
+    """
+    slug = media_dir.name
+
+    def try_drive() -> tuple[str, dict[str, Any] | None, str]:
+        try:
+            data = fetch_drive_result(token_file, drive_root, slug)
+        except json.JSONDecodeError as exc:
+            return "invalid", None, f"Corrupt Drive upload_result.json: {exc}"
+        if data is None:
+            return "missing", None, ""
+        if not isinstance(data, dict):
+            return "invalid", None, "Unexpected Drive upload_result.json payload"
+        return "found", data, ""
+
+    candidates: list[tuple[str, dict[str, Any] | None, str]] = []
+    if source == "drive":
+        candidates.append(try_drive())
+        if bucket and candidates[-1][0] == "missing":
+            candidates.append(_load_gcs_result(gcloud, bucket, slug))
+    elif source == "gcs":
+        if bucket:
+            candidates.append(_load_gcs_result(gcloud, bucket, slug))
+        else:
+            candidates.append(try_drive())
+    else:
+        if bucket:
+            candidates.append(_load_gcs_result(gcloud, bucket, slug))
+        if not candidates or candidates[-1][0] == "missing":
+            candidates.append(try_drive())
+
+    stale_detail = ""
+    for st, data, err in candidates:
+        if st == "invalid":
+            return "invalid", None, err
+        if st == "found" and data is not None:
+            val_state, val_payload, val_detail = _validate_yt_result(
+                media_dir, data, check_stale=check_stale
+            )
+            if val_state != "pending":
+                return val_state, val_payload, val_detail
+            stale_detail = val_detail
+    return "pending", None, stale_detail or "result not ready yet"
 
 
 def cmd_result(args: argparse.Namespace) -> int:
@@ -480,24 +807,33 @@ def cmd_result(args: argparse.Namespace) -> int:
     bucket = args.bucket or cfg.get("bucket") or ""
     job = args.job or cfg.get("job") or "running-yt-upload"
     drive_root = getattr(args, "drive_root", "") or cfg.get("drive_root") or "跑步成片"
+    source = getattr(args, "source", None)
     token_file = Path(getattr(args, "token_file", str(DEFAULT_LOCAL_TOKEN))).expanduser()
     gcloud = find_gcloud()
 
-    result: dict[str, Any] | None = None
-    if bucket:
-        result_uri = f"gs://{bucket}/results/{slug}.json"
-        proc = subprocess.run(
-            [gcloud, "storage", "cat", result_uri],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode == 0:
-            result = json.loads(proc.stdout)
+    state, result, detail = fetch_result_once(
+        media_dir,
+        gcloud=gcloud,
+        bucket=bucket,
+        drive_root=drive_root,
+        token_file=token_file,
+        source=source,
+        check_stale=True,
+    )
 
-    if result is None:
-        result = fetch_drive_result(token_file, drive_root, slug)
+    if state in ("error", "invalid"):
+        if result is not None:
+            if state == "error":
+                out_log = media_dir / "logs" / "youtube-upload-result.json"
+                out_log.parent.mkdir(parents=True, exist_ok=True)
+                out_log.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        if state == "error":
+            log_timeline.fail(media_dir, "youtube-upload", rc=1, note=detail)
+        print(f"YouTube result error: {detail}", file=sys.stderr)
+        return 1
 
-    if result is None:
+    if state != "ok" or result is None:
         where = f"gs://{bucket}/results/{slug}.json" if bucket else f"Drive {drive_root}/{slug}/upload_result.json"
         print(f"Result not ready yet at {where}. Checking recent Cloud Run Job executions...", flush=True)
         if project:
@@ -515,7 +851,7 @@ def cmd_result(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Cloud Run Jobs YouTube upload trigger (GCS default, Drive switchable)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -529,13 +865,25 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--drive-root", default="", help="Drive root folder name (default: 跑步成片)")
         sp.add_argument("--token-file", default=str(DEFAULT_LOCAL_TOKEN))
 
-    sp_up = sub.add_parser("upload", help="Stage episode to GCS (default) or Drive and trigger Cloud Run Job")
+    sp_up = sub.add_parser("upload", help="Trigger YouTube Cloud Run Job (requires GCS staged unless --stage or --source drive)")
     add_common(sp_up)
     sp_up.add_argument("--episode-dir", default="", help="Default: episodes/<slug>")
     sp_up.add_argument("--source", choices=("gcs", "drive"), default=None, help="Staging backend: gcs (default) or drive")
     sp_up.add_argument("--privacy", choices=("public", "unlisted", "private"), default="public")
     sp_up.add_argument("--wait", action="store_true", help="Wait for Cloud Run Job to finish instead of async return")
-    sp_up.add_argument("--keep-staging", action="store_true", help="Do not delete GCS/Drive staging files after upload")
+    sp_up.add_argument(
+        "--stage",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Automatically run stage_gcs before triggering (default: False; requires stage_gcs.py upload first)",
+    )
+    sp_up.add_argument(
+        "--keep-staging",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep staging files after upload (default: True for gcs, False for drive)",
+    )
+    sp_up.add_argument("--force", action="store_true", help="Allow re-upload even if todo/timeline already recorded youtube")
     sp_up.add_argument("--no-verify-drive", action="store_true", help="Skip local Drive API sync wait in --source drive mode")
     sp_up.add_argument("--drive-wait-s", type=int, default=600)
     sp_up.add_argument("--dry-run", action="store_true")
@@ -543,8 +891,13 @@ def main(argv: list[str] | None = None) -> int:
 
     sp_res = sub.add_parser("result", help="Fetch Cloud Run YouTube upload result JSON and mark todo done")
     add_common(sp_res)
+    sp_res.add_argument("--source", choices=("gcs", "drive"), default=None, help="Prefer result from gcs or drive")
     sp_res.set_defaults(func=cmd_result)
+    return parser
 
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     return args.func(args)
 

@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bilibili_upload as bu  # noqa: E402
 import log_timeline  # noqa: E402
 import pack_upload  # noqa: E402
+import stage_gcs  # noqa: E402
 import todo_list  # noqa: E402
 
 CONFIG_PATH = Path("~/Movies/running-content/.bili-cloud/config.json").expanduser()
@@ -116,9 +117,17 @@ def gcs_object_size(gcloud: str, gs_uri: str) -> int | None:
 def remote_staged_sha256s(gcloud: str, bucket: str, slug: str) -> list[str]:
     """sha256 values recorded beside staging/<slug>/video.mp4.
 
-    YouTube writes metadata.json. Bilibili writes bili_metadata.json. Both describe
-    the shared video object. An empty list means neither file recorded a hash.
+    When stage_manifest.json (written by stage_gcs.py) exists with a sha256,
+    it is authoritative so stale metadata.json / bili_metadata.json from an
+    earlier export cannot block a re-staged video. Otherwise falls back to
+    bili_metadata.json and metadata.json for legacy staging runs.
     """
+    manifest = _fetch_stage_manifest(gcloud, bucket, slug)
+    if isinstance(manifest, dict):
+        m_sha = str(manifest.get("sha256") or "").strip().lower()
+        if m_sha:
+            return [m_sha]
+
     prefix = f"gs://{bucket}/staging/{slug}"
     found: list[str] = []
     for name in ("bili_metadata.json", "metadata.json"):
@@ -140,6 +149,23 @@ def remote_staged_sha256s(gcloud: str, bucket: str, slug: str) -> list[str]:
         if sha:
             found.append(sha)
     return found
+
+
+def _fetch_stage_manifest(gcloud: str, bucket: str, slug: str) -> dict[str, Any] | None:
+    uri = f"gs://{bucket}/staging/{slug}/{stage_gcs.STAGE_MANIFEST}"
+    res = subprocess.run(
+        [gcloud, "storage", "cat", uri],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0 or not (res.stdout or "").strip():
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def bilibili_inflight(media_dir: Path) -> bool:
@@ -260,10 +286,13 @@ def stage_to_gcs(
     cover43_path: Path,
     *,
     dry_run: bool,
+    require_staged: bool = False,
+    metadata_only: bool = False,
 ) -> bool:
     prefix = f"gs://{bucket}/staging/{slug}"
     video_dst = f"{prefix}/video.mp4"
     reused_video = False
+    manifest: dict[str, Any] | None = None
     if not dry_run:
         existing_size = gcs_object_size(gcloud, video_dst)
         local_sha = str(meta.get("sha256") or "").strip().lower()
@@ -272,9 +301,17 @@ def stage_to_gcs(
         sha_ok = bool(local_sha) and bool(recorded) and all(item == local_sha for item in recorded)
         if size_ok and sha_ok:
             reused_video = True
+            if not metadata_only:
+                manifest = _fetch_stage_manifest(gcloud, bucket, slug)
             print(
                 f"[gcs] Reusing existing {video_dst} ({existing_size} bytes, sha256 matches)",
                 flush=True,
+            )
+        elif require_staged:
+            raise RuntimeError(
+                f"GCS staging video not ready at {video_dst} "
+                f"(remote_size={existing_size}, expected={meta['video_bytes']}). "
+                f"Run stage_gcs.py upload first or pass --stage."
             )
         elif existing_size is not None:
             print(
@@ -282,21 +319,26 @@ def stage_to_gcs(
                 flush=True,
             )
 
+    skip_shared_media = metadata_only or (
+        reused_video
+        and isinstance(manifest, dict)
+        and bool(manifest.get("gcs_cover_16x9_object"))
+        and bool(manifest.get("gcs_cover_4x3_object"))
+    )
+
     with tempfile.TemporaryDirectory(prefix="bili-meta-") as tmp:
         meta_path = Path(tmp) / "bili_metadata.json"
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         transfers: list[tuple[Path, str]] = []
-        if not reused_video:
+        if not reused_video and not metadata_only:
             transfers.append((video_path, video_dst))
-        transfers.extend([
-            (cover16_path, f"{prefix}/cover-16x9.jpg"),
-            (cover43_path, f"{prefix}/cover-4x3.jpg"),
-            (meta_path, f"{prefix}/bili_metadata.json"),
-        ])
-        gcs_env = os.environ.copy()
-        gcs_env.setdefault("CLOUDSDK_STORAGE_PROCESS_COUNT", "4")
-        gcs_env.setdefault("CLOUDSDK_STORAGE_THREAD_COUNT", "2")
-        gcs_env.setdefault("CLOUDSDK_STORAGE_PARALLEL_COMPOSITE_UPLOAD_COMPONENT_SIZE", "20M")
+        if not skip_shared_media:
+            transfers.extend([
+                (cover16_path, f"{prefix}/cover-16x9.jpg"),
+                (cover43_path, f"{prefix}/cover-4x3.jpg"),
+            ])
+        transfers.append((meta_path, f"{prefix}/bili_metadata.json"))
+        gcs_env = stage_gcs.gcs_transfer_env()
         for src, dst in transfers:
             cmd = [gcloud, "storage", "cp", str(src), dst]
             print(f"[gcs] $ {' '.join(cmd)}", flush=True)
@@ -468,16 +510,40 @@ def cmd_upload(args: argparse.Namespace) -> int:
     print(f"Tags   : {', '.join(meta['tags'])}", flush=True)
 
     gcloud = "gcloud" if args.dry_run else find_gcloud()
-    stage_to_gcs(
-        gcloud,
-        bucket,
-        slug,
-        meta,
-        video_path,
-        cover16_path,
-        cover43_path,
-        dry_run=args.dry_run,
-    )
+    auto_stage = bool(getattr(args, "stage", False))
+    if auto_stage:
+        stage_gcs.stage_episode(
+            media_dir,
+            bucket=bucket,
+            gcloud=gcloud,
+            force=bool(args.force),
+            dry_run=args.dry_run,
+        )
+        stage_to_gcs(
+            gcloud,
+            bucket,
+            slug,
+            meta,
+            video_path,
+            cover16_path,
+            cover43_path,
+            dry_run=args.dry_run,
+            require_staged=not args.dry_run,
+            metadata_only=True,
+        )
+    else:
+        stage_to_gcs(
+            gcloud,
+            bucket,
+            slug,
+            meta,
+            video_path,
+            cover16_path,
+            cover43_path,
+            dry_run=args.dry_run,
+            require_staged=not args.dry_run,
+            metadata_only=args.dry_run,
+        )
 
     if not args.dry_run:
         write_run_id(media_dir, slug, run_id)
@@ -535,10 +601,88 @@ def cmd_upload(args: argparse.Namespace) -> int:
     print(
         f"\n{who} triggered asynchronously! You can safely close/sleep your Mac now.\n"
         "Check result later with:\n"
-        f"  .venv/bin/python tools/publish/bilibili_cloud.py result --media-dir {media_dir}",
+        f"  python tools/publish/bilibili_cloud.py result --media-dir {media_dir}",
         flush=True,
     )
     return 0
+
+
+def fetch_result_once(
+    media_dir: Path,
+    *,
+    gcloud: str,
+    bucket: str,
+) -> tuple[str, dict[str, Any] | None, str]:
+    """Fetch and validate Bilibili result once without mutating local logs.
+
+    Returns (state, payload_or_None, detail):
+      - ('ok', payload, url)        valid completed upload matching slug & run_id
+      - ('error', payload, err_msg) remote reported failure matching slug & run_id
+      - ('pending', None, reason)   result missing or belongs to an older run_id
+      - ('invalid', payload, msg)   slug mismatch or empty bvid
+    """
+    slug = media_dir.name
+    gs_res = f"gs://{bucket}/results/{slug}-bili.json"
+    proc = subprocess.run([gcloud, "storage", "cat", gs_res], capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return "pending", None, f"not ready at {gs_res}"
+
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return "invalid", None, f"Corrupt JSON at {gs_res}: {exc}"
+    if not isinstance(payload, dict):
+        return "invalid", None, f"Unexpected JSON payload at {gs_res}"
+    if payload.get("slug") != slug:
+        return "invalid", payload, f"Result slug mismatch: expected {slug}, got {payload.get('slug')!r}"
+
+    expected_run = read_run_id(media_dir)
+    got_run = str(payload.get("run_id") or "").strip()
+    if expected_run and got_run != expected_run:
+        return (
+            "pending",
+            payload,
+            f"Stale result run_id {got_run or '(missing)'} != expected {expected_run}",
+        )
+
+    if payload.get("status") == "error":
+        err = str(payload.get("error") or "bilibili upload failed")
+        return "error", payload, err
+
+    bvid = str(payload.get("bvid") or "").strip()
+    if not bvid:
+        return "invalid", payload, "Result missing bvid; not marking bilibili done"
+
+    return "ok", payload, str(payload.get("url") or "")
+
+
+def record_bilibili_result(
+    media_dir: Path,
+    payload: dict[str, Any],
+    *,
+    state: str,
+    close_inflight: bool = False,
+) -> Path:
+    """Persist bilibili-upload-result.json and update timeline/todo idempotently."""
+    out_log = media_dir / "logs" / "bilibili-upload-result.json"
+    out_log.parent.mkdir(parents=True, exist_ok=True)
+    out_log.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if state == "error":
+        err = str(payload.get("error") or "bilibili upload failed")
+        log_timeline.fail(media_dir, bu.STEP, rc=1, note=err)
+    elif state == "ok":
+        status = todo_list.load(media_dir)
+        bvid = str(payload.get("bvid") or "").strip()
+        url = str(payload.get("url") or "")
+        via = "ssh" if payload.get("runner") == "ssh" else "gcs"
+        note = f"{bvid} {url} ({via}-{payload.get('line', 'ws')})".strip()
+        if status.get("bilibili") != "done":
+            log_timeline.end(media_dir, bu.STEP, note=note)
+            todo_list.mark(media_dir, "bilibili", "done")
+        elif close_inflight and bilibili_inflight(media_dir):
+            log_timeline.end(media_dir, bu.STEP, note=note)
+    return out_log
 
 
 def cmd_result(args: argparse.Namespace) -> int:
@@ -556,8 +700,9 @@ def cmd_result(args: argparse.Namespace) -> int:
 
     gcloud = find_gcloud()
     gs_res = f"gs://{bucket}/results/{slug}-bili.json"
-    proc = subprocess.run([gcloud, "storage", "cat", gs_res], capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
+    state, payload, detail = fetch_result_once(media_dir, gcloud=gcloud, bucket=bucket)
+
+    if state == "pending" and payload is None:
         print(f"Result not ready yet at {gs_res}. Checking remote status...", flush=True)
         if runner == "ssh" and ssh_host:
             log_path = f"/tmp/bili-upload-{slug}.log"
@@ -572,44 +717,22 @@ def cmd_result(args: argparse.Namespace) -> int:
             )
         return 2
 
-    payload = json.loads(proc.stdout)
-    out_log = media_dir / "logs" / "bilibili-upload-result.json"
-    out_log.parent.mkdir(parents=True, exist_ok=True)
-    out_log.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+    if payload is not None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
 
-    if payload.get("slug") != slug:
-        print(
-            f"Result slug mismatch: expected {slug}, got {payload.get('slug')!r}",
-            file=sys.stderr,
-        )
+    if state in ("invalid", "pending"):
+        print(detail, file=sys.stderr)
         return 1
 
-    expected_run = read_run_id(media_dir)
-    got_run = str(payload.get("run_id") or "").strip()
-    if expected_run and got_run != expected_run:
-        print(
-            f"Stale result run_id {got_run or '(missing)'} != expected {expected_run}",
-            file=sys.stderr,
-        )
+    if state == "error":
+        assert payload is not None
+        record_bilibili_result(media_dir, payload, state="error")
+        print(f"bilibili upload failed: {detail}", file=sys.stderr)
         return 1
 
-    if payload.get("status") == "error":
-        err = str(payload.get("error") or "bilibili upload failed")
-        log_timeline.fail(media_dir, bu.STEP, rc=1, note=err)
-        print(f"bilibili upload failed: {err}", file=sys.stderr)
-        return 1
-
-    bvid = str(payload.get("bvid") or "").strip()
-    if not bvid:
-        print("Result missing bvid; not marking bilibili done", file=sys.stderr)
-        return 1
-
+    assert payload is not None
+    record_bilibili_result(media_dir, payload, state="ok")
     url = payload.get("url", "")
-    via = "ssh" if payload.get("runner") == "ssh" else "gcs"
-    note = f"{bvid} {url} ({via}-{payload.get('line', 'ws')})".strip()
-    log_timeline.end(media_dir, bu.STEP, note=note)
-    todo_list.mark(media_dir, "bilibili", "done")
     print(f"\nVerified bilibili: done in {media_dir / 'logs' / 'todo.md'} ({url})", flush=True)
     return 0
 
@@ -682,6 +805,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     up.add_argument("--tid", type=int, default=bu.TID)
     up.add_argument("--copyright", type=int, default=bu.COPYRIGHT)
+    up.add_argument(
+        "--stage",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Automatically run stage_gcs before triggering (default: False; requires stage_gcs.py upload first)",
+    )
     up.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=True)
     up.add_argument("--wait", action="store_true")
     up.add_argument("--force", action="store_true")
@@ -708,9 +837,9 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     return int(args.func(args))
 
 
