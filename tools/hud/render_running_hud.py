@@ -245,7 +245,8 @@ def prepare_resolved_template(
     if not weather_ok:
         _remove_named_translate(root, "weather_group")
 
-    fit_hash = hashlib.sha1(str(fit_path.resolve()).encode("utf-8")).hexdigest()[:8]
+    tpl_key = f"{fit_path.resolve()}|{cleaned_shoe_name}|{shoe_total_km_after_run}|{int(weather_ok)}"
+    fit_hash = hashlib.sha1(tpl_key.encode("utf-8")).hexdigest()[:8]
     resolved_template = DEFAULT_CONFIG_DIR / f"{template.stem}-{fit_path.stem}-{fit_hash}-resolved.xml"
     tree.write(resolved_template, encoding="unicode")
     return resolved_template
@@ -526,7 +527,10 @@ def _source_sync_map(table: dict) -> dict[str, dict]:
 def _norm_shoe_km(value: object) -> float | None:
     if value is None:
         return None
-    return round(float(value), 3)
+    km = float(value)
+    if km < 0 or km != km:
+        raise ValueError(f"shoe_km_after must be finite and >= 0, got {value!r}")
+    return round(km, 3)
 
 
 def hud_signature(table: dict, *, fps: int = 30) -> dict:
@@ -914,7 +918,7 @@ def export_alphas(
     fit = fits[0] if fits else media_layout.weather_json_write_path(media_dir).with_name("run-data.fit")
     weather = media_layout.weather_json_read_path(media_dir)
     clock_offset_s = edl.clock_offset(table)
-    can_reuse_existing = True
+    can_reuse_existing = False
     saved_sizes: dict[str, int] | None = None
     saved_job_meta: dict[tuple[str, float, float], tuple[str | None, float | None]] | None = None
     manifest_file = hud_manifest_path(media_dir)
@@ -924,16 +928,15 @@ def export_alphas(
             saved_sig = saved_payload.get("signature") or {}
             cur_sig = hud_signature(table, fps=fps)
             global_keys = ("overlay_profile", "shoe_name", "shoe_km_after", "weather_city", "clock_offset_s", "fps")
-            if any(saved_sig.get(k) != cur_sig.get(k) for k in global_keys):
-                can_reuse_existing = False
-            else:
-                if isinstance(saved_payload.get("files"), list):
+            if not any(saved_sig.get(k) != cur_sig.get(k) for k in global_keys):
+                files_list = saved_payload.get("files")
+                jobs_list = saved_sig.get("jobs")
+                if isinstance(files_list, list) and isinstance(jobs_list, list):
                     saved_sizes = {
                         str(row["path"]): int(row["bytes"])
-                        for row in saved_payload["files"]
+                        for row in files_list
                         if isinstance(row, dict) and "path" in row and "bytes" in row
                     }
-                if isinstance(saved_sig.get("jobs"), list):
                     saved_job_meta = {
                         (
                             str(row["clip"]),
@@ -943,9 +946,10 @@ def export_alphas(
                             str(row["fit"]) if row.get("fit") else None,
                             _norm_shoe_km(row.get("shoe_km_after")),
                         )
-                        for row in saved_sig["jobs"]
+                        for row in jobs_list
                         if isinstance(row, dict) and "clip" in row and "src_start_s" in row and "src_end_s" in row
                     }
+                    can_reuse_existing = True
         except (json.JSONDecodeError, TypeError, ValueError):
             can_reuse_existing = False
     pending = []
@@ -953,10 +957,10 @@ def export_alphas(
     for plan in plans:
         dest = plan["dest"]
         rel = dest.relative_to(media_dir).as_posix()
-        size_ok = (saved_sizes is None) or (dest.is_file() and saved_sizes.get(rel) == dest.stat().st_size)
+        size_ok = saved_sizes is not None and dest.is_file() and saved_sizes.get(rel) == dest.stat().st_size
         job_key = (plan["clip"], round(float(plan["src_start_s"]), 6), round(float(plan["src_end_s"]), 6))
         cur_meta = (plan.get("fit"), _norm_shoe_km(plan.get("shoe_km_after")))
-        meta_ok = (saved_job_meta is None) or (saved_job_meta.get(job_key) == cur_meta)
+        meta_ok = saved_job_meta is not None and saved_job_meta.get(job_key) == cur_meta
         if not meta_ok:
             any_job_invalidated = True
         if can_reuse_existing and size_ok and meta_ok and dest.is_file() and _alpha_matches(dest, plan["overlay_profile"]):

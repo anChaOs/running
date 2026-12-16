@@ -140,6 +140,78 @@ class TestDualFitHud(unittest.TestCase):
                 self.assertEqual(render_calls, [("2026-12-16-fit1.fit", 641.0, ["raw/2026-12-16-open.mp4"])])
                 self.assertTrue(hud.alphas_ready(mdir, table2))
 
+    def test_export_alphas_does_not_reuse_without_manifest_or_after_mid_render_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp)
+            (mdir / "raw").mkdir()
+            (mdir / "data").mkdir()
+            (mdir / "data" / "fit-old.fit").write_bytes(b"old")
+            (mdir / "data" / "fit-new.fit").write_bytes(b"new")
+            (mdir / "data" / "2026-12-16-run-data.fit").write_bytes(b"main")
+            (mdir / "raw" / "2026-12-16-open.mp4").write_bytes(b"v1")
+            (mdir / "raw" / "2026-12-16-run-a.mp4").write_bytes(b"v2")
+
+            keeps = [
+                {"clip": "raw/2026-12-16-open.mp4", "src_start_s": 0.0, "src_end_s": 5.0},
+                {"clip": "raw/2026-12-16-run-a.mp4", "src_start_s": 0.0, "src_end_s": 5.0},
+            ]
+            durations = {"raw/2026-12-16-open.mp4": 10.0, "raw/2026-12-16-run-a.mp4": 10.0}
+            table_old = _make_table(
+                [
+                    {"clip": "raw/2026-12-16-open.mp4", "fit": "data/fit-old.fit", "offset_s": 0.0},
+                    {"clip": "raw/2026-12-16-run-a.mp4", "fit": "data/2026-12-16-run-data.fit", "offset_s": 0.0},
+                ],
+                keeps,
+            )
+            table_new = _make_table(
+                [
+                    {"clip": "raw/2026-12-16-open.mp4", "fit": "data/fit-new.fit", "offset_s": 0.0},
+                    {"clip": "raw/2026-12-16-run-a.mp4", "fit": "data/2026-12-16-run-data.fit", "offset_s": 0.0},
+                ],
+                keeps,
+            )
+
+            # Seed stale alpha files on disk with NO manifest -> must re-render both clips, never reuse.
+            for plan in hud.plan_alpha_jobs(mdir, table_old, durations):
+                plan["dest"].parent.mkdir(parents=True, exist_ok=True)
+                plan["dest"].write_bytes(b"stale-old-alpha")
+
+            rendered: list[str] = []
+
+            def fake_ok(args) -> int:
+                for p in args.alpha_jobs:
+                    rendered.append(f"{Path(args.fit).name}:{p['clip']}")
+                    Path(p["dest"]).parent.mkdir(parents=True, exist_ok=True)
+                    Path(p["dest"]).write_bytes(b"fresh-alpha")
+                return 0
+
+            with (
+                patch.object(hud, "_render_main", side_effect=fake_ok),
+                patch.object(hud, "_alpha_matches", return_value=True),
+            ):
+                hud.export_alphas(mdir, table_old, durations, dry_run=False)
+            self.assertEqual(len(rendered), 2)
+
+            # Switch open to fit-new, simulate crash during render AFTER manifest is unlinked.
+            with (
+                patch.object(hud, "_render_main", return_value=1),
+                patch.object(hud, "_alpha_matches", return_value=True),
+            ):
+                with self.assertRaises(SystemExit):
+                    hud.export_alphas(mdir, table_new, durations, dry_run=False)
+            self.assertFalse(hud.hud_manifest_path(mdir).is_file())
+
+            # Retry with table_new must NOT reuse the unverified stale files; must re-render both.
+            rendered.clear()
+            with (
+                patch.object(hud, "_render_main", side_effect=fake_ok),
+                patch.object(hud, "_alpha_matches", return_value=True),
+            ):
+                hud.export_alphas(mdir, table_new, durations, dry_run=False)
+            self.assertIn("fit-new.fit:raw/2026-12-16-open.mp4", rendered)
+            self.assertEqual(len(rendered), 2)
+            self.assertTrue(hud.alphas_ready(mdir, table_new))
+
 
 if __name__ == "__main__":
     unittest.main()
