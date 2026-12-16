@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-16-sub3-interval/
 
 - B 站：https://www.bilibili.com/video/BV1YLUGzhEC7
 - YouTube：https://youtu.be/IfZp33hzcQs
-- 抖音：待补
+- 抖音：https://v.douyin.com/7DyE3uqK5kw/
