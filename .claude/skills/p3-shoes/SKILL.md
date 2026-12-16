@@ -18,7 +18,7 @@ description: 查或追加跑鞋累计里程并算出 HUD -sn/-sk（本场跑完�
 本场 km（FIT `distance` 最大值 / 1000）：
 
 ```bash
-.venv/bin/python - <<'PY'
+python - <<'PY'
 from pathlib import Path
 import sys
 sys.path.insert(0, "tools")

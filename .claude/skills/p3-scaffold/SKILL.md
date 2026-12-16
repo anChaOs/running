@@ -25,16 +25,16 @@ description: 新建一期 episodes/YYYY-MM-DD-slug 和 episode.md。用户说建
 6. 初始化媒体目录与初始清单（`todo_list.py init` 会同时建好分类子目录 `raw/`、`data/`、`stills/`、`covers/`、`preview/`、`upload/`、`logs/` 与全 `pending` 清单）。文件已在就不要再 `init`：
 
 ```bash
-.venv/bin/python tools/todo_list.py \
+python tools/todo_list.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug init
 ```
 
 还没有 `logs/timeline.txt` 时，先写一行 `# YYYY-MM-DD-slug timeline (Asia/Shanghai)`。再用 helper 记 `scaffold`（已有这条 `END` 就不要再记）：
 
 ```bash
-.venv/bin/python tools/log_timeline.py \
+python tools/log_timeline.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug start scaffold
-.venv/bin/python tools/log_timeline.py \
+python tools/log_timeline.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug end scaffold
 ```
 

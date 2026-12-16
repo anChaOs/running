@@ -25,18 +25,18 @@ description: 用 tools/publish/bilibili_cloud.py 经 GCS + 东京 SSH（默认 a
 
 ```bash
 # 1. 触发投稿（YouTube 已传 GCS 时自动复用 video.mp4，触发后可合盖）
-.venv/bin/python tools/publish/bilibili_cloud.py upload \
+python tools/publish/bilibili_cloud.py upload \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 
 # 2. 取回 BV 并标 bilibili: done
-.venv/bin/python tools/publish/bilibili_cloud.py result \
+python tools/publish/bilibili_cloud.py result \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 
 # 3. 本机 cookies 更新后同步到远端（按当前 runner 自动同步到 SSH 或 Secret Manager）
-.venv/bin/python tools/publish/bilibili_cloud.py sync-cookies
+python tools/publish/bilibili_cloud.py sync-cookies
 
 # 如需临时回退到 Cloud Run
-.venv/bin/python tools/publish/bilibili_cloud.py upload \
+python tools/publish/bilibili_cloud.py upload \
   --runner cloud-run -l ws \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 ```
@@ -49,7 +49,7 @@ description: 用 tools/publish/bilibili_cloud.py 经 GCS + 东京 SSH（默认 a
 
 ```bash
 biliup -u ~/Movies/running-content/.biliup/cookies.json renew   # 失效则改 login 扫码
-.venv/bin/python tools/publish/bilibili_cloud.py sync-cookies
+python tools/publish/bilibili_cloud.py sync-cookies
 ```
 
 ## 成功后

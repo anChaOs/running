@@ -30,7 +30,7 @@ description: 把手机未重命名导出（VID_*.mp4、DCIM）收进 ~/Movies/ru
 
 1. **先 dry-run 核对角色与 mtime**：
    ```bash
-   .venv/bin/python tools/ingest/ingest_run_media.py \
+   python tools/ingest/ingest_run_media.py \
      --src <原始导出目录> \
      --date YYYY-MM-DD \
      --slug <slug> \
@@ -45,7 +45,7 @@ description: 把手机未重命名导出（VID_*.mp4、DCIM）收进 ~/Movies/ru
 2. **用户确认后加 `--apply`**：默认 `mv` 归位并保留 mtime（需留原件加 `--copy`），锁原片↔FIT 写入 `logs/program.json`，并自动执行句间刀 `--record`（不剪加 `--skip-pause-trim`）。跑完记 `ingest` 墙钟并核对 `logs/todo.md`（`ingest: done`，有句间刀时 `edl: done`）。
 3. **已收过素材需单独补句间刀**（默认 dry-run，确认后加 `--record`；默认保留片头，掐片头加 `--no-keep-lead-silence`）：
    ```bash
-   .venv/bin/python tools/ingest/trim_talk_pauses.py \
+   python tools/ingest/trim_talk_pauses.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
      --record \
      --targets open,close,run

@@ -79,17 +79,17 @@ inbox 碎片 / 灵光一闪 → skill `p3-library` 进主题库 → 有拍摄日
 
 ## HUD 脚本
 
-依赖：Python 3.10+、系统 `ffmpeg`、仓库 `.venv` 里的 `gopro-overlay`。渲染脚本会 `import fitdecode`，必须用 `.venv/bin/python`。macOS 缺图形依赖时：`brew install cairo pkg-config`。
+依赖：Python 3.10+、系统 `ffmpeg`、项目 Python venv 里的 `gopro-overlay` / `fitdecode`。venv 所在目录不固定（可能在当前仓、git worktree 对应的主仓根或已激活虚拟环境），运行 `tools/` 脚本时自行定位对应 venv 的 `python` 即可，下文示例统一写作 `python`。macOS 缺图形依赖时：`brew install cairo pkg-config`。
 
 默认模板 `tools/hud/templates/gopro-dashboard-overlay-running-hud-landscape-map-safe.xml`：带地图，不放右上角（无地图版是 `...-landscape.xml`）。默认字体为仓库捆绑的 `Source Han Sans SC Heavy`（`tools/hud/fonts/SourceHanSansSC-Heavy.otf`，字色纯白、无描边）。温度写 `°C` / `°`，不要写 `℃`（部分字体缺字）。右下是运动时长、日期、当天时间、`AIR 湿度% · 气温°`、`FEEL 体感°`（不显示 GPS）。运动时长用 FIT timer 起停，不含暂停。天气用 `--weather-city shanghai`（FIT 时间窗 + 上海城市场点，不发 GPS）；不需要时加 `--no-weather`。跑鞋 `-sk` 查 `training/logs/shoes.md`。默认把文件 `mtime` 当视频结束时间再对齐 FIT。HUD 优先加在 `run-*`，一般不加 `open`/`close`。
 
 成片先记 `logs/program.json`（原片时钟和成片时间表），预览按这张表写 `review-preview.edl`。记录 HUD 用 `--record-only`，不要加 `--preview`。时间表冻结后，用户校对字幕（只改错字和换行）与准备并行：`--prep-alpha -j 6`（8 核建议 6，默认 2，默认编码 `qtrle`）+ `--measure-only` 测成片混音。确认字幕后只跑一次 `final_export.py --confirmed`，烧字幕并套用已测响度。
 
 ```bash
-.venv/bin/python tools/hud/probe_video_times.py \
+python tools/hud/probe_video_times.py \
   ~/Movies/running-content/YYYY-MM-DD-topic/YYYY-MM-DD-run-a.mp4
 
-.venv/bin/python tools/hud/render_running_hud.py \
+python tools/hud/render_running_hud.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-topic \
   --record-only \
   --weather-city shanghai \

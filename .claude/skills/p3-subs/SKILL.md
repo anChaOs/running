@@ -20,7 +20,7 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
 ## 前置与依赖
 
 - 需要 `logs/program.json` 和 `YYYY-MM-DD-review-preview.edl`（缺则先 `/p3-assemble`）。对口型前必须冻结时间表（`program_edl.py freeze`，`force_align.py` 也会自动冻）。若冻后改了刀点导致 `subs_stale`，必须用对得上新表的 wav 重跑对齐。
-- 主路径依赖本机 `agy` CLI（`agy models` 可看可用 Gemini 多模态模型）；阶段二对口型依赖 `.venv/bin/pip install -r tools/subs/requirements.txt`（模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
+- 主路径依赖本机 `agy` CLI（`agy models` 可看可用 Gemini 多模态模型）；阶段二对口型依赖 `pip install -r tools/subs/requirements.txt`（模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
 - **先在 `episode.md` 填好 `专名：`**（顿号分隔），脚本会自动读作防拼写听错参考；未填也不阻塞流程。
 
 ## 阶段一：多模态听音频直出初稿与停门
@@ -29,7 +29,7 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
    - 脚本会自动按 Silero VAD 静音空隙把音频切成 ~2.5 分钟 mp3 分段（存入 `asr/chunks/`），并发调用 `agy -p` 通过云端 Gemini 模型听音频（注意：音频分片会发往云端，如对隐私有纯本地要求请改用离线 Whisper 回退路径），直接输出忠于原句且已断行（目标 7～14 字、无中文标点）的 `episodes/YYYY-MM-DD-slug/subtitles.txt`，并生成 `asr/multimodal-report.md`（列出模型自报存疑、硬切接缝与偏长/切条提醒）。
    - **支持通过提示词自定义模型与思考级别**：用户如果在对话里指定了模型或思考级别（例如「用 `gemini-4-neon-high` 做字幕」「换 `gemini-4-carbon-medium`」「思考级别开 `high`」），透传 `--model <模型名>` / `--effort <none|low|medium|high|xhigh|max>`；未指定时保持默认 `gemini-4-hydrogen-medium`（可用 `agy models` 查询可选 Gemini 模型）。
    ```bash
-   .venv/bin/python tools/subs/multimodal_subs.py \
+   python tools/subs/multimodal_subs.py \
      --audio ~/Movies/running-content/YYYY-MM-DD-slug/asr/YYYY-MM-DD-run-final.wav \
      --txt episodes/YYYY-MM-DD-slug/subtitles.txt
    # 如用户指定模型/思考级别，追加：--model <model> [--effort <level>]
@@ -37,9 +37,9 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
    产物唯一源稿：`episodes/YYYY-MM-DD-slug/subtitles.txt`（单行格式 `0:00:00.00–0:00:02.44  正文`，横屏底栏有 HUD 严禁两行）。跑完核对 `logs/todo.md`（`subs: waiting-review`）。
    - **同时并行启动准备**：AGY 听音频走云端推理、几乎不占本机 CPU，可在启动 `multimodal_subs.py` 的同时（或完成后立刻）后台并行跑冻结后的 HUD 透明层与响度测量：
    ```bash
-   .venv/bin/python tools/hud/render_running_hud.py \
+   python tools/hud/render_running_hud.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug --prep-alpha -j 6
-   .venv/bin/python tools/assemble/final_export.py \
+   python tools/assemble/final_export.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug --measure-only
    ```
 2. **离线回退路径（仅当 `agy` 不可用或用户明确要求用 Whisper 时）**：
@@ -54,26 +54,26 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
 0. **按空格切行（如用户提出）**：若用户用空格标了换行，在 `force_align.py` 前按空格拆条（保留数字/英文间空格，只断开不改字）。
 1. **强制对齐**（只改时间、不改字；`interp`/`unanchored` 必须对着音频核对）：
    ```bash
-   .venv/bin/python tools/subs/force_align.py \
+   python tools/subs/force_align.py \
      --txt episodes/YYYY-MM-DD-slug/subtitles.txt \
      --audio ~/Movies/running-content/YYYY-MM-DD-slug/asr/YYYY-MM-DD-run-final.wav
    ```
    跑完核对 `logs/todo.md`（`subs: aligned`）。
 2. **质检门**：
    ```bash
-   .venv/bin/python tools/subs/check_subs.py \
+   python tools/subs/check_subs.py \
      --subs episodes/YYYY-MM-DD-slug/subtitles.txt \
      --audio ~/Movies/running-content/YYYY-MM-DD-slug/asr/YYYY-MM-DD-run-final.wav
    ```
    机器过门 ≠ 可写 `confirmed`：硬失败行必须列给人听（未经同意不开播放器）；`check_subs.py` 报用户手加括号时保留。
 3. **用户明确确认后落账**：改 `assets.md` 为 `subs: done`、`episode.md` 为 `status: edited`，并执行（agent 禁止擅自加 `--confirmed`）：
    ```bash
-   .venv/bin/python tools/todo_list.py \
+   python tools/todo_list.py \
      --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark subs confirmed --confirmed
    ```
 4. **生成外挂 SRT**（分类目录写进 `upload/subtitles.srt`，并按 `preview/*.edl` 同名同步 sidecar `.srt`；旧平铺期写根；勿在烧字成片旁留同名 `.srt`）：
    ```bash
-   .venv/bin/python tools/subs/txt_to_subs.py \
+   python tools/subs/txt_to_subs.py \
      --txt episodes/YYYY-MM-DD-slug/subtitles.txt --media-dir auto
    ```
 5. **写 `plan.md` 简介、抖音文案与标签**：读取 [plan-copywriting.md](references/plan-copywriting.md)，严格按校准后的 `subtitles.txt` 写入 `plan.md`。

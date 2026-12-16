@@ -14,7 +14,7 @@ description: 核对审片播放清单或对最终成片抽帧验收（final-qc�
   - 抽帧发现问题：改 `subtitles.txt` 或 `logs/program.json` 重跑 `final_export.py --confirmed`，禁止对成片单独烧字或补跑响度。
   - 抽帧通过后执行：
     ```bash
-    .venv/bin/python tools/todo_list.py \
+    python tools/todo_list.py \
       --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark final-qc done
     ```
     标完核对 `logs/todo.md`（`final-qc: done`），**立刻停下等用户审片并说「可以发了」**（清单等待点；不要在这里提前打包）。

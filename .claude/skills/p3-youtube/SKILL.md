@@ -36,14 +36,14 @@ description: 把本期 upload/ 成片经 GCS（默认）或 Google Drive（手�
 ### 默认：GCS + Cloud Run Job（推荐，最快且无 Drive 桌面版同步黑盒）
 
 ```bash
-.venv/bin/python tools/publish/youtube_cloud.py upload \
+python tools/publish/youtube_cloud.py upload \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 ```
 
 ### 手动切换：Google Drive + Cloud Run Job
 
 ```bash
-.venv/bin/python tools/publish/youtube_cloud.py upload \
+python tools/publish/youtube_cloud.py upload \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
   --source drive
 ```
@@ -57,7 +57,7 @@ description: 把本期 upload/ 成片经 GCS（默认）或 Google Drive（手�
 稍后（通常 1–3 分钟，或合盖回来后）运行：
 
 ```bash
-.venv/bin/python tools/publish/youtube_cloud.py result \
+python tools/publish/youtube_cloud.py result \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 ```
 

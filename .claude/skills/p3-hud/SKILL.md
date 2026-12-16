@@ -24,14 +24,14 @@ description: 先把跑鞋、天气和透明层规格记进 logs/program.json（-
 先探测时间（不改 `todo.md`）；**有 `open`/`open-*` 原片时，`layout`/`freeze` 前必跑 `detect_watch_beep.py`**（约 2 秒）。检出开表「滴」声即 `calibrate` 校准全片时钟（跨开表刻自动切开，开表刻起出 HUD）；未检出按默认 `file-modified` 继续：
 
 ```bash
-.venv/bin/python tools/hud/probe_video_times.py \
+python tools/hud/probe_video_times.py \
   ~/Movies/running-content/YYYY-MM-DD-slug/raw/YYYY-MM-DD-run-a.mp4
 
 # 必查（有 open 原片时）：检测 COROS 开表「滴」声并校准时钟（也可手填 --at <秒> 或 --offset <秒>）
-.venv/bin/python tools/hud/detect_watch_beep.py \
+python tools/hud/detect_watch_beep.py \
   --video ~/Movies/running-content/YYYY-MM-DD-slug/raw/YYYY-MM-DD-open.mp4 \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
-.venv/bin/python tools/program_edl.py \
+python tools/program_edl.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
   calibrate --clip raw/YYYY-MM-DD-open.mp4 --at <开表秒> --source beep
 ```
@@ -39,7 +39,7 @@ description: 先把跑鞋、天气和透明层规格记进 logs/program.json（-
 再只记录、不渲染（明确不要天气改 `--no-weather`；已有缓存用 `--weather-json`）：
 
 ```bash
-.venv/bin/python tools/hud/render_running_hud.py \
+python tools/hud/render_running_hud.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
   --record-only \
   --weather-city shanghai \
@@ -54,7 +54,7 @@ description: 先把跑鞋、天气和透明层规格记进 logs/program.json（-
 `logs/program.json` 已 `frozen`、`preview: done` 且**优先独享 CPU 跑完 `draft_subs.py` 交出 `subtitles.txt`（`subs: waiting-review`）时**，**立刻并行启动**（与用户校对字幕并行，不要抢在转写初稿前占满 CPU；8 核用 `-j 6`，核少拿掉 `-j` 默认 2）：
 
 ```bash
-.venv/bin/python tools/hud/render_running_hud.py \
+python tools/hud/render_running_hud.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
   --prep-alpha \
   -j 6

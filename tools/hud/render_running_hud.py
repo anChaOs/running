@@ -1291,11 +1291,80 @@ def _parse_args(argv: list[str] | None = None):
     return parser.parse_args(argv)
 
 
+def _git_common_repo_root(repo_root: Path) -> Path | None:
+    """Resolve main repo root from a git worktree via --git-common-dir."""
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        return None
+    if not raw:
+        return None
+    git_dir = Path(raw)
+    if git_dir.name == ".git":
+        return git_dir.parent
+    return None
+
+
+def resolve_gopro_python(
+    repo_root: Path = REPO_ROOT,
+    *,
+    executable: str | Path | None = None,
+    virtual_env: str | None = None,
+) -> Path | None:
+    """Locate the Python binary inside whichever venv holds gopro-overlay.
+
+    Priority:
+      1. Currently running interpreter if gopro-dashboard.py sits next to it
+      2. Active VIRTUAL_ENV if gopro-dashboard.py sits inside its bin/
+      3. repo_root/.venv/bin/python (standard single-repo checkout)
+      4. Main repo's .venv/bin/python discovered via git-common-dir (git worktree)
+      5. gopro-dashboard.py on PATH -> sibling python
+    """
+    exe = Path(sys.executable if executable is None else executable)
+    if (exe.parent / "gopro-dashboard.py").exists():
+        return exe
+
+    ve = os.environ.get("VIRTUAL_ENV") if virtual_env is None else virtual_env
+    if ve:
+        ve_bin = Path(ve) / "bin"
+        if (ve_bin / "gopro-dashboard.py").exists():
+            for name in ("python", "python3"):
+                cand = ve_bin / name
+                if cand.exists():
+                    return cand
+
+    local_venv = repo_root / ".venv" / "bin" / "python"
+    if local_venv.exists():
+        return local_venv
+
+    common_root = _git_common_repo_root(repo_root)
+    if common_root is not None and common_root != repo_root:
+        common_venv = common_root / ".venv" / "bin" / "python"
+        if common_venv.exists():
+            return common_venv
+
+    on_path = shutil.which("gopro-dashboard.py")
+    if on_path:
+        path_bin = Path(on_path).parent
+        for name in ("python", "python3"):
+            cand = path_bin / name
+            if cand.exists():
+                return cand
+    return None
+
+
 def _render_main(args) -> int:
-    gopro_python = REPO_ROOT / ".venv" / "bin" / "python"
+    gopro_python = resolve_gopro_python(REPO_ROOT)
     gopro_dashboard = Path(__file__).resolve().parent / "gopro_dashboard_wrap.py"
-    if not gopro_python.exists():
-        raise SystemExit(f"Missing CLI: {gopro_python}")
+    if gopro_python is None or not gopro_python.exists():
+        raise SystemExit(
+            "Missing gopro-overlay venv Python; run with a Python venv that has gopro-overlay installed "
+            "(or activate VIRTUAL_ENV / place .venv in the repo root)."
+        )
     if not gopro_dashboard.exists():
         raise SystemExit(f"Missing CLI: {gopro_dashboard}")
 

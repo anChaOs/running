@@ -27,7 +27,7 @@ description: 发布报告。published 之后立刻做，只出一张可打开的
 写完后统一跑一次同步脚本，把 `logs/`、`episode-repo/` 与 `publish-report.html` 一并同步到 Google Drive `running-retrospect/<YYYY-MM-DD-slug>/` 并刷新 `INDEX.md`：
 
 ```bash
-.venv/bin/python tools/publish/sync_retrospect_drive.py \
+python tools/publish/sync_retrospect_drive.py \
   --media-dir ~/Movies/running-content/<YYYY-MM-DD-slug>
 ```
 
