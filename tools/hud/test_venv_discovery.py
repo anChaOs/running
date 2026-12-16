@@ -127,6 +127,8 @@ class TestFlexibleVenvDiscovery(unittest.TestCase):
             pipx_py, pipx_dash = _make_venv(root / "pipx-venv" / "bin", with_dashboard=True)
             local_bin = root / "local-bin"
             local_bin.mkdir()
+            # Decoy python3 in ~/.local/bin must NOT hijack a pipx symlinked gopro-dashboard.py
+            (local_bin / "python3").write_text("", encoding="utf-8")
             shim = local_bin / "gopro-dashboard.py"
             shim.symlink_to(pipx_dash)
 
@@ -149,13 +151,18 @@ class TestFlexibleVenvDiscovery(unittest.TestCase):
                 return "../../.git\n"
 
             with (
-                patch.dict(os.environ, {"GIT_DIR": "/bogus/.git", "GIT_WORK_TREE": "/bogus"}, clear=False),
+                patch.dict(
+                    os.environ,
+                    {"GIT_DIR": "/bogus/.git", "GIT_WORK_TREE": "/bogus", "GIT_COMMON_DIR": "/bogus/.git"},
+                    clear=False,
+                ),
                 patch.object(venv_locate.subprocess, "check_output", side_effect=fake_check_output),
             ):
                 found = venv_locate.git_common_repo_root(worktree)
             self.assertEqual(found, main_repo)
             self.assertNotIn("GIT_DIR", seen_env)
             self.assertNotIn("GIT_WORK_TREE", seen_env)
+            self.assertNotIn("GIT_COMMON_DIR", seen_env)
 
 
 if __name__ == "__main__":

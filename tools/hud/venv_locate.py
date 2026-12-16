@@ -17,7 +17,7 @@ def git_common_repo_root(repo_root: Path) -> Path | None:
     Avoids --path-format=absolute (Git 2.31+) by resolving relative output against repo_root,
     and strips GIT_DIR / GIT_WORK_TREE so inherited git hook env vars cannot hijack discovery.
     """
-    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
     try:
         raw = subprocess.check_output(
             ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
@@ -89,7 +89,8 @@ def resolve_gopro_env(
     on_path = shutil.which(DASHBOARD_SCRIPT)
     if on_path:
         raw_path = Path(on_path)
-        for cand_dir in (raw_path.parent, raw_path.resolve().parent):
+        cand_dirs = (raw_path.resolve().parent,) if raw_path.is_symlink() else (raw_path.parent,)
+        for cand_dir in cand_dirs:
             pair = _pair_in_bin(cand_dir)
             if pair is not None:
                 return pair
