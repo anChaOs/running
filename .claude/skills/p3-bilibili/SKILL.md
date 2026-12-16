@@ -19,26 +19,16 @@ description: 用 tools/publish/bilibili_cloud.py 经 GCS + 东京 SSH（默认 a
 2. `episodes/<slug>/plan.md` 已有「## 标题」、「### B 站」简介、「## 标签」B 站段（脚本自动定位并校字数）。
 3. Cookie：`~/Movies/running-content/.biliup/cookies.json`（已同步到远端 `aliyun_jp:~/bili-uploader/cookies.json` 或 GCP Secret Manager）。
 
-## 远端投稿（推荐统一编排；也可单跑原子脚本）
+## 远端投稿
 
 默认按 `~/.bili-cloud/config.json` 走 `ssh`（`aliyun_jp` + `-l qn`，首次部署见 `tools/publish/cloud_bili/deploy_ssh.sh`；备用 Cloud Run `us-west1` + `-l ws` 见 `deploy.sh`）。
 
-### 推荐：双平台统一全自动（GCS 只传 1 次 → 并发 YT & B 站 → 自动落账）
+双平台全自动直接走 `python tools/publish/publish_cloud.py upload --media-dir ~/Movies/running-content/YYYY-MM-DD-slug`（一次传 GCS → 并发触发 YT & B 站 → 自动等结果落账；选项见 `--help`）。
+
+单跑本平台原子脚本（GCS 需先 `stage_gcs.py upload`，或加 `--stage` 自动补传）：
 
 ```bash
-python tools/publish/publish_cloud.py upload \
-  --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
-# 只发 B 站：加 --platforms bilibili；触发完立刻合盖：加 --no-wait（回头跑 publish_cloud.py result）
-```
-
-### 原子脚本单跑（Step 1 stage → Step 3 B 站）
-
-```bash
-# 0. 如尚未上传 GCS，先执行 Step 1（幂等复用）
-python tools/publish/stage_gcs.py upload \
-  --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
-
-# 1. 触发投稿（默认校验 GCS 已就绪，只传 bili_metadata.json；单跑自动补传可加 --stage）
+# 1. 触发投稿（触发后可合盖）
 python tools/publish/bilibili_cloud.py upload \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 
