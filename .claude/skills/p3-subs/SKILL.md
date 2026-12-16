@@ -20,7 +20,7 @@ description: 字幕支路：AGY 多模态原生听音频直出已断行字幕（
 ## 前置与依赖
 
 - 需要 `logs/program.json` 和 `YYYY-MM-DD-review-preview.edl`（缺则先 `/p3-assemble`）。对口型前必须冻结时间表（`program_edl.py freeze`，`force_align.py` 也会自动冻）。若冻后改了刀点导致 `subs_stale`，必须用对得上新表的 wav 重跑对齐。
-- 主路径依赖本机 `agy` CLI（`agy models` 可看可用 Gemini 多模态模型）；阶段二对口型依赖 `pip install -r tools/subs/requirements.txt`（模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
+- 主路径依赖本机 `agy` CLI（`agy models` 可看可用 Gemini 多模态模型）；阶段二对口型依赖 `python -m pip install -r tools/subs/requirements.txt`（确保装进同一项目 venv；模型自动从 ModelScope 拉到 `~/Movies/running-content/.models/faster-whisper-large-v3-turbo/`）。
 - **先在 `episode.md` 填好 `专名：`**（顿号分隔），脚本会自动读作防拼写听错参考；未填也不阻塞流程。
 
 ## 阶段一：多模态听音频直出初稿与停门

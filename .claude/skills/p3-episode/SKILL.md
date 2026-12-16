@@ -17,7 +17,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 
 ## 全局协议（所有成片 skill 共用）
 
-子 skill 不重复展开以下 4 条，统一以本节为准。各 skill 命令示例里的 `python` 均指安装了项目依赖的 venv Python（venv 路径不固定，由调用方按当前环境或主仓自行定位，无需写死路径）：
+子 skill 不重复展开以下 4 条，统一以本节为准。各 skill 命令示例里的 `python` 均指安装了项目依赖（含 `fitdecode`、`gopro-overlay` 等）的 venv Python——venv 路径不固定，按「已激活 `$VIRTUAL_ENV` → 本仓 `.venv` → 主仓 `.venv`（worktree 用 `git rev-parse --git-common-dir` 找父目录）→ 其它已配置 venv」自行定位，勿误用系统裸 python：
 
 1. **进度清单门闩（`logs/todo.md`）**：这是硬门闩，不是备忘；**不要拿文件名或 `assets.md` 当进度**。每跑完脚本或完成一步立刻读 `logs/todo.md`，该标的马上标；清单不对就停。前置未完成禁止打勾。手补命令：
    ```bash

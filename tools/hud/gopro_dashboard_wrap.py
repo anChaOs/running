@@ -9,8 +9,6 @@ import json
 import math
 import os
 import runpy
-import shutil
-import subprocess
 import sys
 from datetime import datetime
 from datetime import timedelta
@@ -35,6 +33,7 @@ from PIL import ImageDraw
 from PIL import ImageFont
 
 from route_progress import completed_route_index
+import venv_locate
 from route_progress import progress_from_entry
 
 
@@ -1139,34 +1138,10 @@ else:
     if _range_start is not None and _range_end is not None:
         _install_hud_range_window(_range_start, _range_end)
 
-def _resolve_gopro_dashboard() -> Path:
-    candidates: list[Path] = [Path(sys.executable).parent / "gopro-dashboard.py"]
-    ve = os.environ.get("VIRTUAL_ENV")
-    if ve:
-        candidates.append(Path(ve) / "bin" / "gopro-dashboard.py")
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    candidates.append(repo_root / ".venv" / "bin" / "gopro-dashboard.py")
-    try:
-        raw = subprocess.check_output(
-            ["git", "-C", str(repo_root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-        if raw and Path(raw).name == ".git":
-            candidates.append(Path(raw).parent / ".venv" / "bin" / "gopro-dashboard.py")
-    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
-        pass
-    on_path = shutil.which("gopro-dashboard.py")
-    if on_path:
-        candidates.append(Path(on_path))
-    for cand in candidates:
-        if cand.exists():
-            return cand
+dashboard = venv_locate.resolve_gopro_dashboard(Path(__file__).resolve().parent.parent.parent)
+if dashboard is None:
     raise SystemExit(
         "Missing gopro-dashboard.py; run with the Python inside your gopro-overlay venv."
     )
-
-
-dashboard = _resolve_gopro_dashboard()
 sys.argv = [str(dashboard), *_argv]
 runpy.run_path(str(dashboard), run_name="__main__")

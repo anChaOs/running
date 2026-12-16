@@ -79,7 +79,7 @@ inbox 碎片 / 灵光一闪 → skill `p3-library` 进主题库 → 有拍摄日
 
 ## HUD 脚本
 
-依赖：Python 3.10+、系统 `ffmpeg`、项目 Python venv 里的 `gopro-overlay` / `fitdecode`。venv 所在目录不固定（可能在当前仓、git worktree 对应的主仓根或已激活虚拟环境），运行 `tools/` 脚本时自行定位对应 venv 的 `python` 即可，下文示例统一写作 `python`。macOS 缺图形依赖时：`brew install cairo pkg-config`。
+依赖：Python 3.10+、系统 `ffmpeg`、项目 Python venv 里的 `gopro-overlay` 与 `fitdecode`（渲染脚本外层即会 `import fitdecode`，须用安装了项目依赖的 venv Python，勿用系统裸 python）。venv 路径不固定，按「已激活 `$VIRTUAL_ENV` → 本仓 `.venv` → git worktree 对应的主仓 `.venv`（`git rev-parse --git-common-dir` 父目录）→ 其它已配置 venv」自行定位即可，下文与各 skill 示例中的 `python` 均指该 venv Python。macOS 缺图形依赖时：`brew install cairo pkg-config`。
 
 默认模板 `tools/hud/templates/gopro-dashboard-overlay-running-hud-landscape-map-safe.xml`：带地图，不放右上角（无地图版是 `...-landscape.xml`）。默认字体为仓库捆绑的 `Source Han Sans SC Heavy`（`tools/hud/fonts/SourceHanSansSC-Heavy.otf`，字色纯白、无描边）。温度写 `°C` / `°`，不要写 `℃`（部分字体缺字）。右下是运动时长、日期、当天时间、`AIR 湿度% · 气温°`、`FEEL 体感°`（不显示 GPS）。运动时长用 FIT timer 起停，不含暂停。天气用 `--weather-city shanghai`（FIT 时间窗 + 上海城市场点，不发 GPS）；不需要时加 `--no-weather`。跑鞋 `-sk` 查 `training/logs/shoes.md`。默认把文件 `mtime` 当视频结束时间再对齐 FIT。HUD 优先加在 `run-*`，一般不加 `open`/`close`。
 
