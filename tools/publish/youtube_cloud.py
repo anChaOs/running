@@ -784,6 +784,7 @@ def fetch_result_once(
         if not candidates or candidates[-1][0] == "missing":
             candidates.append(try_drive())
 
+    stale_detail = ""
     for st, data, err in candidates:
         if st == "invalid":
             return "invalid", None, err
@@ -793,7 +794,8 @@ def fetch_result_once(
             )
             if val_state != "pending":
                 return val_state, val_payload, val_detail
-    return "pending", None, "result not ready yet"
+            stale_detail = val_detail
+    return "pending", None, stale_detail or "result not ready yet"
 
 
 def cmd_result(args: argparse.Namespace) -> int:
@@ -821,6 +823,10 @@ def cmd_result(args: argparse.Namespace) -> int:
 
     if state in ("error", "invalid"):
         if result is not None:
+            if state == "error":
+                out_log = media_dir / "logs" / "youtube-upload-result.json"
+                out_log.parent.mkdir(parents=True, exist_ok=True)
+                out_log.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(result, ensure_ascii=False, indent=2))
         if state == "error":
             log_timeline.fail(media_dir, "youtube-upload", rc=1, note=detail)
@@ -885,6 +891,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_res = sub.add_parser("result", help="Fetch Cloud Run YouTube upload result JSON and mark todo done")
     add_common(sp_res)
+    sp_res.add_argument("--source", choices=("gcs", "drive"), default=None, help="Prefer result from gcs or drive")
     sp_res.set_defaults(func=cmd_result)
     return parser
 

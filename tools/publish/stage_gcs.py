@@ -43,7 +43,13 @@ SUBTITLES_SRT = "subtitles.srt"
 def load_json_config(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid JSON in config file {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise SystemExit(f"Expected JSON object in config file {path}")
+    return data
 
 
 def resolve_bucket(
@@ -425,7 +431,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     )
     uri = f"gs://{bucket}/staging/{assets['slug']}/video.mp4"
     if matched:
-        src = STAGE_MANIFEST if manifest else "platform metadata"
+        has_manifest_sha = isinstance(manifest, dict) and bool(str(manifest.get("sha256") or "").strip())
+        src = STAGE_MANIFEST if has_manifest_sha else "platform metadata"
         print(f"OK: {uri} ({existing_size} bytes, sha256={assets['sha256'][:12]}... via {src})")
         return 0
     print(

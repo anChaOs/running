@@ -801,6 +801,99 @@ class PublishCloudOrchestratorTests(unittest.TestCase):
                 ])
             self.assertEqual(rc_err, 1)
 
+    def test_no_keep_staging_rejected_for_dual_gcs_publish(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            media, ep, _sha = _make_episode(Path(td))
+            yt_cfg = Path(td) / "yt.json"
+            bili_cfg = Path(td) / "bili.json"
+            yt_cfg.write_text(json.dumps({"project": "proj", "bucket": "bkt"}), encoding="utf-8")
+            bili_cfg.write_text(
+                json.dumps({"project": "proj", "bucket": "bkt", "runner": "ssh", "ssh_host": "aliyun_jp"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit) as ctx:
+                pc.main([
+                    "upload",
+                    "--media-dir", str(media),
+                    "--episode-dir", str(ep),
+                    "--yt-config", str(yt_cfg),
+                    "--bili-config", str(bili_cfg),
+                    "--no-keep-staging",
+                    "--dry-run",
+                ])
+            self.assertIn("--no-keep-staging", str(ctx.exception))
+
+    def test_transient_poll_exception_retries_when_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            media, _ep, _sha = _make_episode(Path(td))
+            todo_list.mark(media, "drive", "done")
+            log_timeline.start(media, "youtube-upload")
+            yt_payload = {
+                "slug": media.name,
+                "source": "gcs",
+                "url": "https://youtu.be/RETRYOK",
+                "finished_at": (datetime.now(timezone.utc) + timedelta(seconds=2)).isoformat(),
+            }
+            calls = {"n": 0}
+
+            def flaky_fetch(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("transient network hiccup")
+                return ("ok", yt_payload, yt_payload["url"])
+
+            with (
+                mock.patch.object(yt, "fetch_result_once", side_effect=flaky_fetch),
+                mock.patch.object(pc.time, "sleep", return_value=None),
+            ):
+                res = pc.collect_results(
+                    media,
+                    ["youtube"],
+                    gcloud="gcloud",
+                    bucket="bkt",
+                    yt_cfg={"project": "proj", "region": "us-west1", "drive_root": "跑步成片", "token_file": "/nonexistent", "source": "gcs"},
+                    wait=True,
+                    poll_interval=1,
+                    wait_timeout=10,
+                )
+            self.assertEqual(calls["n"], 2)
+            self.assertEqual(res["youtube"], ("ok", "https://youtu.be/RETRYOK"))
+            self.assertEqual(todo_list.load(media)["youtube"], "done")
+
+    def test_result_subcommand_closes_inflight_force_reupload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            media, _ep, _sha = _make_episode(Path(td))
+            todo_list.mark(media, "drive", "done")
+            todo_list.mark(media, "youtube", "done")
+            log_timeline.start(media, "youtube-upload")
+            yt_cfg = Path(td) / "yt.json"
+            bili_cfg = Path(td) / "bili.json"
+            yt_cfg.write_text(json.dumps({"project": "proj", "bucket": "bkt"}), encoding="utf-8")
+            bili_cfg.write_text(json.dumps({"project": "proj", "bucket": "bkt"}), encoding="utf-8")
+            yt_payload = {"slug": media.name, "source": "gcs", "url": "https://youtu.be/FORCED"}
+
+            with (
+                mock.patch.object(pc, "find_gcloud", return_value="gcloud"),
+                mock.patch.object(yt, "fetch_result_once", return_value=("ok", yt_payload, yt_payload["url"])),
+            ):
+                rc = pc.main([
+                    "result",
+                    "--media-dir", str(media),
+                    "--platforms", "youtube",
+                    "--yt-config", str(yt_cfg),
+                    "--bili-config", str(bili_cfg),
+                ])
+            self.assertEqual(rc, 0)
+            self.assertFalse(yt.youtube_inflight(media))
+
+    def test_load_json_config_corrupt_raises_system_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "bad.json"
+            bad.write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                stage_gcs.load_json_config(bad)
+            self.assertIn("Invalid JSON", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

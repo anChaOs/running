@@ -224,6 +224,18 @@ def preflight_validate(
     if need_gcs and not bucket:
         raise SystemExit("Missing GCS bucket. Pass --bucket or configure .yt-cloud / .bili-cloud config.json.")
 
+    both_gcs = (
+        "youtube" in plan["trigger_platforms"]
+        and yt_cfg["source"] == "gcs"
+        and "bilibili" in plan["trigger_platforms"]
+    )
+    if both_gcs and not args.keep_staging:
+        raise SystemExit(
+            "Cannot use --no-keep-staging when publishing to both YouTube and Bilibili via GCS "
+            "(risk of deleting shared video.mp4 mid-upload). Leave --keep-staging enabled "
+            "(GCS 1-day lifecycle cleans staging/) or run publish_cloud.py cleanup afterwards."
+        )
+
     if "youtube" in plan["trigger_platforms"]:
         assert episode_dir is not None
         yt.refuse_duplicate_upload(media_dir, args.force)
@@ -432,6 +444,10 @@ def collect_results(
                         _log(f"[publish] YouTube DONE: {url}")
                         results["youtube"] = ("ok", url)
                     elif state == "error":
+                        if payload is not None:
+                            out_log = media_dir / "logs" / "youtube-upload-result.json"
+                            out_log.parent.mkdir(parents=True, exist_ok=True)
+                            out_log.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                         log_timeline.fail(media_dir, "youtube-upload", rc=1, note=detail)
                         _log(f"[publish] YouTube FAILED: {detail}", err=True)
                         results["youtube"] = ("error", detail)
@@ -475,8 +491,12 @@ def collect_results(
                     else:
                         still_pending.append("bilibili")
             except Exception as exc:
-                _log(f"[publish] {p} poll error: {exc}", err=True)
-                results[p] = ("error", str(exc))
+                if wait:
+                    _log(f"[publish] {p} transient poll error (will retry): {exc}", err=True)
+                    still_pending.append(p)
+                else:
+                    _log(f"[publish] {p} poll error: {exc}", err=True)
+                    results[p] = ("error", str(exc))
 
         pending = still_pending
         if not pending:
@@ -670,6 +690,7 @@ def cmd_result(args: argparse.Namespace) -> int:
         poll_interval=args.poll_interval,
         wait_timeout=args.wait_timeout,
         check_stale_yt=True,
+        close_inflight=True,
     )
     print_summary(slug, res_map)
     statuses = [st for st, _ in res_map.values()]
