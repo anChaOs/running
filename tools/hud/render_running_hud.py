@@ -244,7 +244,7 @@ def prepare_resolved_template(
     if not weather_ok:
         _remove_named_translate(root, "weather_group")
 
-    resolved_template = DEFAULT_CONFIG_DIR / f"{template.stem}-resolved.xml"
+    resolved_template = DEFAULT_CONFIG_DIR / f"{template.stem}-{fit_path.stem}-resolved.xml"
     tree.write(resolved_template, encoding="unicode")
     return resolved_template
 
@@ -511,6 +511,22 @@ def job_is_full_clip(job: dict, full: float | None) -> bool:
 
 def hud_signature(table: dict, *, fps: int = 30) -> dict:
     hud = table.get("hud") or {}
+    sync_map = {str(r["clip"]): r for r in table.get("source_sync", []) if isinstance(r, dict) and r.get("clip")}
+    distinct_fits = {str(r["fit"]) for r in sync_map.values() if r.get("fit")}
+    multi_fit = len(distinct_fits) > 1
+    sig_jobs = []
+    for job in edl.hud_jobs(table, fps):
+        item: dict = {
+            "clip": job["clip"],
+            "src_start_s": round(float(job["src_start_s"]), 6),
+            "src_end_s": round(float(job["src_end_s"]), 6),
+        }
+        sync = sync_map.get(str(job["clip"])) or {}
+        if multi_fit and sync.get("fit"):
+            item["fit"] = str(sync["fit"])
+        if sync.get("shoe_km_after") is not None:
+            item["shoe_km_after"] = float(sync["shoe_km_after"])
+        sig_jobs.append(item)
     return {
         "overlay_profile": hud.get("overlay_profile") or edl.DEFAULT_OVERLAY_PROFILE,
         "shoe_name": hud.get("shoe_name"),
@@ -518,14 +534,7 @@ def hud_signature(table: dict, *, fps: int = 30) -> dict:
         "weather_city": hud.get("weather_city"),
         "clock_offset_s": round(edl.clock_offset(table), 4),
         "fps": fps,
-        "jobs": [
-            {
-                "clip": job["clip"],
-                "src_start_s": round(float(job["src_start_s"]), 6),
-                "src_end_s": round(float(job["src_end_s"]), 6),
-            }
-            for job in edl.hud_jobs(table, fps)
-        ],
+        "jobs": sig_jobs,
     }
 
 
@@ -537,21 +546,26 @@ def plan_alpha_jobs(media_dir: Path, table: dict, durations: dict[str, float] | 
     """每个要画 HUD 的留下区间一条。源是原片，产物不是 keeps。"""
     durations = durations or {}
     offset_s = edl.clock_offset(table)
+    sync_map = {str(r["clip"]): r for r in table.get("source_sync", []) if isinstance(r, dict) and r.get("clip")}
     plans = []
     for job in edl.hud_jobs(table, fps):
         full = durations.get(job["clip"])
         ranged = not job_is_full_clip(job, full)
-        plans.append(
-            {
-                "clip": job["clip"],
-                "source": media_layout.resolve_media_path(media_dir, job["clip"], subdirs=(media_layout.RAW_DIR,)),
-                "dest": alpha_dest(media_dir, job, fps=fps, clock_offset_s=offset_s),
-                "src_start_s": float(job["src_start_s"]),
-                "src_end_s": float(job["src_end_s"]),
-                "overlay_profile": str(job["overlay_profile"]),
-                "ranged": ranged,
-            }
-        )
+        sync = sync_map.get(str(job["clip"])) or {}
+        plan: dict = {
+            "clip": job["clip"],
+            "source": media_layout.resolve_media_path(media_dir, job["clip"], subdirs=(media_layout.RAW_DIR,)),
+            "dest": alpha_dest(media_dir, job, fps=fps, clock_offset_s=offset_s),
+            "src_start_s": float(job["src_start_s"]),
+            "src_end_s": float(job["src_end_s"]),
+            "overlay_profile": str(job["overlay_profile"]),
+            "ranged": ranged,
+        }
+        if sync.get("fit"):
+            plan["fit"] = str(sync["fit"])
+        if sync.get("shoe_km_after") is not None:
+            plan["shoe_km_after"] = float(sync["shoe_km_after"])
+        plans.append(plan)
     return plans
 
 
@@ -933,23 +947,38 @@ def export_alphas(
         # 先撤销旧清单，避免中途失败时把旧参数和新渲染出的半截产物混在一起。
         manifest_file.unlink(missing_ok=True)
     for profile, profile_plans in _plans_by_profile(pending).items():
-        argv = overlay_render_argv(
-            render_dir=media_dir,
-            clips=list(dict.fromkeys(plan["clip"] for plan in profile_plans)),
-            output_dir=media_dir / "hud-renders" / profile,
-            fit=fit,
-            hud=hud,
-            weather=weather,
-            profile=profile,
-            jobs=worker_count,
-            clock_offset_s=clock_offset_s,
-        )
-        args = _parse_args(argv)
-        args.alpha_jobs = profile_plans
-        # 不走 main()：调用方决定墙钟记在 hud-render 还是 final-export。
-        rc = _render_main(args)
-        if rc:
-            raise SystemExit(f"HUD render failed for profile {profile}")
+        fit_groups: dict[tuple[Path, float | None], list[dict]] = {}
+        for plan in profile_plans:
+            plan_fit = (
+                media_layout.resolve_media_path(media_dir, plan["fit"], subdirs=(media_layout.DATA_DIR,))
+                if plan.get("fit")
+                else fit
+            )
+            if not plan_fit.is_file():
+                plan_fit = fit
+            plan_shoe_km = float(plan["shoe_km_after"]) if plan.get("shoe_km_after") is not None else None
+            fit_groups.setdefault((plan_fit, plan_shoe_km), []).append(plan)
+        for (group_fit, group_shoe_km), group_plans in fit_groups.items():
+            group_hud = dict(hud)
+            if group_shoe_km is not None:
+                group_hud["shoe_km_after"] = group_shoe_km
+            argv = overlay_render_argv(
+                render_dir=media_dir,
+                clips=list(dict.fromkeys(plan["clip"] for plan in group_plans)),
+                output_dir=media_dir / "hud-renders" / profile,
+                fit=group_fit,
+                hud=group_hud,
+                weather=weather,
+                profile=profile,
+                jobs=worker_count,
+                clock_offset_s=clock_offset_s,
+            )
+            args = _parse_args(argv)
+            args.alpha_jobs = group_plans
+            # 不走 main()：调用方决定墙钟记在 hud-render 还是 final-export。
+            rc = _render_main(args)
+            if rc:
+                raise SystemExit(f"HUD render failed for profile {profile} fit {group_fit.name}")
     for plan in plans:
         if not plan["dest"].is_file():
             raise SystemExit(f"HUD alpha missing: {plan['dest']}")
