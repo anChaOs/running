@@ -33,6 +33,7 @@ from PIL import ImageDraw
 from PIL import ImageFont
 
 from route_progress import completed_route_index
+import venv_locate
 from route_progress import progress_from_entry
 
 
@@ -1137,6 +1138,10 @@ else:
     if _range_start is not None and _range_end is not None:
         _install_hud_range_window(_range_start, _range_end)
 
-dashboard = Path(__file__).resolve().parent.parent.parent / ".venv" / "bin" / "gopro-dashboard.py"
+dashboard = venv_locate.resolve_gopro_dashboard(Path(__file__).resolve().parent.parent.parent)
+if dashboard is None:
+    raise SystemExit(
+        "Missing gopro-dashboard.py; run with the Python inside your gopro-overlay venv."
+    )
 sys.argv = [str(dashboard), *_argv]
 runpy.run_path(str(dashboard), run_name="__main__")

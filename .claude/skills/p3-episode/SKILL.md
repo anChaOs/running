@@ -17,16 +17,16 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 
 ## 全局协议（所有成片 skill 共用）
 
-子 skill 不重复展开以下 4 条，统一以本节为准：
+子 skill 不重复展开以下 4 条，统一以本节为准。各 skill 命令示例里的 `python` 均指安装了项目依赖（含 `fitdecode`、`gopro-overlay` 等）的 venv Python——venv 路径不固定，按「已激活 `$VIRTUAL_ENV` → 本仓 `.venv` → 主仓 `.venv`（worktree 用 `git rev-parse --git-common-dir` 找父目录）→ 其它已配置 venv」自行定位，勿误用系统裸 python：
 
 1. **进度清单门闩（`logs/todo.md`）**：这是硬门闩，不是备忘；**不要拿文件名或 `assets.md` 当进度**。每跑完脚本或完成一步立刻读 `logs/todo.md`，该标的马上标；清单不对就停。前置未完成禁止打勾。手补命令：
    ```bash
-   .venv/bin/python tools/todo_list.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark <step> done
+   python tools/todo_list.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark <step> done
    ```
    字幕状态为 `waiting-review` / `aligned` / `confirmed`；标 `confirmed` 必须加 `--confirmed` 且仅限用户明确确认后。改刀点、冷开场、插入或重记 HUD 规格时，脚本会把已勾的准备步骤打回 `pending`。
 2. **墙钟日志（`logs/timeline.txt` + `logs/failures.md`）**：Asia/Shanghai，`YYYY-MM-DD HH:MM:SS`（不知秒就别编），只追加不改旧行。`START`/`END`/`FAIL` 各一行，失败自动追加 `failures.md`。官方脚本会自动写，无脚本挂钩时用：
    ```bash
-   .venv/bin/python tools/log_timeline.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug start|end|fail <step>
+   python tools/log_timeline.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug start|end|fail <step>
    ```
    步名：`scaffold` `ingest` `shoes` `cover` `hud-render` `review-preview` `draft-subs` `force-align` `final-export` `pack-upload` `drive-stage` `youtube-upload` `bilibili-upload` `published`（`p3-qc` 不单记）。
 3. **唯三人工等待点**（其它步骤不要停下来等确认；封面确认、打开审片预览、必听硬失败都不是等待点）：
@@ -70,7 +70,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 - **默认**：换原片，或冷开场进正片（`lead → open`、`open → run-*`、`run-a → run-b`、`run-* → close`），接缝走 `wind`。默认 `0.23s`（30fps 下单侧 7 帧 / 总 14 帧零黑边无缝甩镜，峰值对齐 `whoosh.wav`），不缩短总时长，预览清单仍是硬切。同原片句间刀和插入段默认硬切。叠化 `xfade` 只在旧表或显式指定时生效。
 - **自由度**：审片或排表时，按这条接缝的语义连贯度和情绪节奏决定要不要改默认。情绪沉、上下句咬得很紧，改成硬切；节奏紧，把甩镜压到 `0.10–0.13s`。
   ```bash
-  .venv/bin/python tools/program_edl.py \
+  python tools/program_edl.py \
     --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
     transition --before <seg_id> --type cut|wind [--duration <秒>]
   ```
@@ -78,7 +78,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 - **冷开场**：优先取完整原句，保留自然呼吸。只在明显口误或超长空白时才修剪，不做无意义的静音切碎。转场默认落在 `lead → open` 交界处，冷开场内部不另加转场。
 - 手写贴图若按某版成片量秒数，必须带 `--expect-duration`（差超 0.15s 拒绝写入）；数据图用 `close-stats` 自动均分：
   ```bash
-  .venv/bin/python tools/program_edl.py \
+  python tools/program_edl.py \
     --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
     overlay --asset <图> --start <秒> --end <秒> \
     --expect-duration <当时的成片秒数> --role graphic
@@ -111,7 +111,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 确认字幕（`subs: confirmed`）后，只跑一次 `final_export.py --confirmed`（缺的透明层或响度会自动补齐，内部编排与规格见 `tools/assemble/final_export.py` 与 `tools/export-spec.json`，默认 1080p30 HEVC）：
 
 ```bash
-.venv/bin/python tools/assemble/final_export.py \
+python tools/assemble/final_export.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
   --episode-dir episodes/YYYY-MM-DD-slug \
   --out ~/Movies/running-content/YYYY-MM-DD-slug/YYYY-MM-DD-run-final.mp4 \

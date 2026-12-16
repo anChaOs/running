@@ -22,11 +22,13 @@ except ImportError:  # 运行时由仓库 .venv 提供；静态检查环境可�
     fitdecode = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from export_spec import PREVIEW_SPEC, video_codec_args
 import log_timeline
 import media_layout
 import program_edl as edl
 import todo_list
+import venv_locate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 HUD_DIR = Path(__file__).resolve().parent
@@ -1370,11 +1372,25 @@ def _parse_args(argv: list[str] | None = None):
     return parser.parse_args(argv)
 
 
+def resolve_gopro_python(
+    repo_root: Path = REPO_ROOT,
+    *,
+    executable: str | Path | None = None,
+    virtual_env: str | None = None,
+) -> Path | None:
+    return venv_locate.resolve_gopro_python(
+        repo_root, executable=executable, virtual_env=virtual_env
+    )
+
+
 def _render_main(args) -> int:
-    gopro_python = REPO_ROOT / ".venv" / "bin" / "python"
+    gopro_python = resolve_gopro_python(REPO_ROOT)
     gopro_dashboard = Path(__file__).resolve().parent / "gopro_dashboard_wrap.py"
-    if not gopro_python.exists():
-        raise SystemExit(f"Missing CLI: {gopro_python}")
+    if gopro_python is None or not gopro_python.exists():
+        raise SystemExit(
+            "Missing gopro-overlay venv Python (checked current interpreter, VIRTUAL_ENV, "
+            "repo .venv, git-common-dir main repo .venv, and PATH)."
+        )
     if not gopro_dashboard.exists():
         raise SystemExit(f"Missing CLI: {gopro_dashboard}")
 

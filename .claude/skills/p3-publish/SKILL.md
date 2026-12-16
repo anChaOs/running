@@ -19,7 +19,7 @@ description: 发布收尾：用户说「可以发了」时打包 upload/；给�
 进来先核对 `logs/todo.md`：`final-export` 与 `final-qc` 必须均为 `done`，且用户已说「可以发了」。然后打包 `upload/`（不重编码；ASCII `/` 自动转全角 `／`，平台标题仍用 `plan.md` 原文）：
 
 ```bash
-.venv/bin/python tools/publish/pack_upload.py \
+python tools/publish/pack_upload.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
   --episode-dir episodes/YYYY-MM-DD-slug
 ```
@@ -40,7 +40,7 @@ description: 发布收尾：用户说「可以发了」时打包 upload/；给�
 3. **立刻出发布报告并同步复盘到 Google Drive**（不要等清临时确认）：
    - 走 `/p3-publish-report` 生成 `publish-report.html`，写完后统一跑一次同步脚本把 `logs/`、`episode-repo/` 和 `publish-report.html` 一并同步到 Google Drive `running-retrospect/<YYYY-MM-DD-slug>/` 并刷新 `INDEX.md`（历史归档期自动保留）：
      ```bash
-     .venv/bin/python tools/publish/sync_retrospect_drive.py \
+     python tools/publish/sync_retrospect_drive.py \
        --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
      ```
    - 若暂不出报告或 PR 暂合不了，也要立刻先跑一次上述同步命令，不要干等。清临时不动 `logs/` 和 `publish-report.html`。

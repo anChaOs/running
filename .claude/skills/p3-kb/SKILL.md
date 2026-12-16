@@ -23,7 +23,7 @@ description: 跑步自媒体知识库（knowledge/wiki/）的维护与检索工�
 |---|---|---|
 | 沉淀新文章、论文、口播笔记、截图转写或外部交件 | `ingest` | 查重 → 原文入 `raw/` → 写/改 `wiki/` → 更新 `index.md` 与 `log.md` → 跑 `kb_lint.py` |
 | 查某个概念、中英文术语/别名、证据边界或某位来源的观点 | `query` | 先读 `wiki/index.md` → 按标题或 `aliases` 定位概念页 → 区分事实/体验/推测作答 |
-| 知识库体检、查断链、补别名、修 frontmatter 或拆大页 | `lint` | 跑 `.venv/bin/python tools/kb_lint.py` → 汇报 error/warning → 经确认后修复 |
+| 知识库体检、查断链、补别名、修 frontmatter 或拆大页 | `lint` | 跑 `python tools/kb_lint.py` → 汇报 error/warning → 经确认后修复 |
 
 ## 1. ingest（沉淀入库）
 
@@ -36,7 +36,7 @@ description: 跑步自媒体知识库（knowledge/wiki/）的维护与检索工�
    - 正文用 `[[页名]]` 链到已有页，并给相关页补反向链接。
    - 保持原子粒度（单页尽量控制在 15 KB 以内；长专题拆成主概念 + 子题页）。
 5. 同步更新 `knowledge/wiki/index.md`（一句话摘要）并在 `knowledge/wiki/log.md` 末尾追加一条记录。
-6. 运行 `.venv/bin/python tools/kb_lint.py`，确保新增/改动无 error。
+6. 运行 `python tools/kb_lint.py`，确保新增/改动无 error。
 
 ## 2. query（检索问答）
 
@@ -47,7 +47,7 @@ description: 跑步自媒体知识库（knowledge/wiki/）的维护与检索工�
 
 1. 运行：
    ```bash
-   .venv/bin/python tools/kb_lint.py
+   python tools/kb_lint.py
    ```
 2. 按严重级别向用户汇报：
    - **Errors（必修）**：缺失/非法 frontmatter、`index.md` 漏页或悬空链接、`[[wikilink]]` / `related` 断链、`sources` 指向 `wiki/` 或不存在的文件。
