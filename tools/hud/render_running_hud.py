@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -244,7 +245,9 @@ def prepare_resolved_template(
     if not weather_ok:
         _remove_named_translate(root, "weather_group")
 
-    resolved_template = DEFAULT_CONFIG_DIR / f"{template.stem}-resolved.xml"
+    tpl_key = f"{fit_path.resolve()}|{cleaned_shoe_name}|{shoe_total_km_after_run}|{int(weather_ok)}"
+    fit_hash = hashlib.sha1(tpl_key.encode("utf-8")).hexdigest()[:8]
+    resolved_template = DEFAULT_CONFIG_DIR / f"{template.stem}-{fit_path.stem}-{fit_hash}-resolved.xml"
     tree.write(resolved_template, encoding="unicode")
     return resolved_template
 
@@ -509,8 +512,44 @@ def job_is_full_clip(job: dict, full: float | None) -> bool:
     return float(job["src_start_s"]) <= 0.02 and float(job["src_end_s"]) >= float(full) - 0.02
 
 
+def _source_sync_map(table: dict) -> dict[str, dict]:
+    sync_map: dict[str, dict] = {}
+    for row in table.get("source_sync", []):
+        if not isinstance(row, dict) or not row.get("clip"):
+            continue
+        clip = str(row["clip"])
+        if clip in sync_map:
+            raise ValueError(f"duplicate source_sync clip: {clip}")
+        sync_map[clip] = row
+    return sync_map
+
+
+def _norm_shoe_km(value: object) -> float | None:
+    if value is None:
+        return None
+    km = float(value)
+    if km < 0 or km != km:
+        raise ValueError(f"shoe_km_after must be finite and >= 0, got {value!r}")
+    return round(km, 3)
+
+
 def hud_signature(table: dict, *, fps: int = 30) -> dict:
     hud = table.get("hud") or {}
+    sync_map = _source_sync_map(table)
+    sig_jobs = []
+    for job in edl.hud_jobs(table, fps):
+        item: dict = {
+            "clip": job["clip"],
+            "src_start_s": round(float(job["src_start_s"]), 6),
+            "src_end_s": round(float(job["src_end_s"]), 6),
+        }
+        sync = sync_map.get(str(job["clip"])) or {}
+        if sync.get("fit"):
+            item["fit"] = str(sync["fit"])
+        shoe_km = _norm_shoe_km(sync.get("shoe_km_after"))
+        if shoe_km is not None:
+            item["shoe_km_after"] = shoe_km
+        sig_jobs.append(item)
     return {
         "overlay_profile": hud.get("overlay_profile") or edl.DEFAULT_OVERLAY_PROFILE,
         "shoe_name": hud.get("shoe_name"),
@@ -518,14 +557,7 @@ def hud_signature(table: dict, *, fps: int = 30) -> dict:
         "weather_city": hud.get("weather_city"),
         "clock_offset_s": round(edl.clock_offset(table), 4),
         "fps": fps,
-        "jobs": [
-            {
-                "clip": job["clip"],
-                "src_start_s": round(float(job["src_start_s"]), 6),
-                "src_end_s": round(float(job["src_end_s"]), 6),
-            }
-            for job in edl.hud_jobs(table, fps)
-        ],
+        "jobs": sig_jobs,
     }
 
 
@@ -537,21 +569,27 @@ def plan_alpha_jobs(media_dir: Path, table: dict, durations: dict[str, float] | 
     """每个要画 HUD 的留下区间一条。源是原片，产物不是 keeps。"""
     durations = durations or {}
     offset_s = edl.clock_offset(table)
+    sync_map = _source_sync_map(table)
     plans = []
     for job in edl.hud_jobs(table, fps):
         full = durations.get(job["clip"])
         ranged = not job_is_full_clip(job, full)
-        plans.append(
-            {
-                "clip": job["clip"],
-                "source": media_layout.resolve_media_path(media_dir, job["clip"], subdirs=(media_layout.RAW_DIR,)),
-                "dest": alpha_dest(media_dir, job, fps=fps, clock_offset_s=offset_s),
-                "src_start_s": float(job["src_start_s"]),
-                "src_end_s": float(job["src_end_s"]),
-                "overlay_profile": str(job["overlay_profile"]),
-                "ranged": ranged,
-            }
-        )
+        sync = sync_map.get(str(job["clip"])) or {}
+        plan: dict = {
+            "clip": job["clip"],
+            "source": media_layout.resolve_media_path(media_dir, job["clip"], subdirs=(media_layout.RAW_DIR,)),
+            "dest": alpha_dest(media_dir, job, fps=fps, clock_offset_s=offset_s),
+            "src_start_s": float(job["src_start_s"]),
+            "src_end_s": float(job["src_end_s"]),
+            "overlay_profile": str(job["overlay_profile"]),
+            "ranged": ranged,
+        }
+        if sync.get("fit"):
+            plan["fit"] = str(sync["fit"])
+        shoe_km = _norm_shoe_km(sync.get("shoe_km_after"))
+        if shoe_km is not None:
+            plan["shoe_km_after"] = shoe_km
+        plans.append(plan)
     return plans
 
 
@@ -880,8 +918,9 @@ def export_alphas(
     fit = fits[0] if fits else media_layout.weather_json_write_path(media_dir).with_name("run-data.fit")
     weather = media_layout.weather_json_read_path(media_dir)
     clock_offset_s = edl.clock_offset(table)
-    can_reuse_existing = True
+    can_reuse_existing = False
     saved_sizes: dict[str, int] | None = None
+    saved_job_meta: dict[tuple[str, float, float], tuple[str | None, float | None]] | None = None
     manifest_file = hud_manifest_path(media_dir)
     if manifest_file.is_file():
         try:
@@ -889,22 +928,42 @@ def export_alphas(
             saved_sig = saved_payload.get("signature") or {}
             cur_sig = hud_signature(table, fps=fps)
             global_keys = ("overlay_profile", "shoe_name", "shoe_km_after", "weather_city", "clock_offset_s", "fps")
-            if any(saved_sig.get(k) != cur_sig.get(k) for k in global_keys):
-                can_reuse_existing = False
-            elif isinstance(saved_payload.get("files"), list):
-                saved_sizes = {
-                    str(row["path"]): int(row["bytes"])
-                    for row in saved_payload["files"]
-                    if isinstance(row, dict) and "path" in row and "bytes" in row
-                }
+            if not any(saved_sig.get(k) != cur_sig.get(k) for k in global_keys):
+                files_list = saved_payload.get("files")
+                jobs_list = saved_sig.get("jobs")
+                if isinstance(files_list, list) and isinstance(jobs_list, list):
+                    saved_sizes = {
+                        str(row["path"]): int(row["bytes"])
+                        for row in files_list
+                        if isinstance(row, dict) and "path" in row and "bytes" in row
+                    }
+                    saved_job_meta = {
+                        (
+                            str(row["clip"]),
+                            round(float(row["src_start_s"]), 6),
+                            round(float(row["src_end_s"]), 6),
+                        ): (
+                            str(row["fit"]) if row.get("fit") else None,
+                            _norm_shoe_km(row.get("shoe_km_after")),
+                        )
+                        for row in jobs_list
+                        if isinstance(row, dict) and "clip" in row and "src_start_s" in row and "src_end_s" in row
+                    }
+                    can_reuse_existing = True
         except (json.JSONDecodeError, TypeError, ValueError):
             can_reuse_existing = False
     pending = []
+    any_job_invalidated = False
     for plan in plans:
         dest = plan["dest"]
         rel = dest.relative_to(media_dir).as_posix()
-        size_ok = (saved_sizes is None) or (dest.is_file() and saved_sizes.get(rel) == dest.stat().st_size)
-        if can_reuse_existing and size_ok and dest.is_file() and _alpha_matches(dest, plan["overlay_profile"]):
+        size_ok = saved_sizes is not None and dest.is_file() and saved_sizes.get(rel) == dest.stat().st_size
+        job_key = (plan["clip"], round(float(plan["src_start_s"]), 6), round(float(plan["src_end_s"]), 6))
+        cur_meta = (plan.get("fit"), _norm_shoe_km(plan.get("shoe_km_after")))
+        meta_ok = saved_job_meta is not None and saved_job_meta.get(job_key) == cur_meta
+        if not meta_ok:
+            any_job_invalidated = True
+        if can_reuse_existing and size_ok and meta_ok and dest.is_file() and _alpha_matches(dest, plan["overlay_profile"]):
             _log(f"reuse {rel}")
             continue
         pending.append(plan)
@@ -929,27 +988,47 @@ def export_alphas(
                 f"with --jobs {usable}"
             )
         return [plan["dest"] for plan in plans]
-    if pending and not can_reuse_existing and manifest_file.is_file():
+    # Validate and group all pending per-clip FITs up front so missing FITs fail before any render work.
+    grouped_renders: list[tuple[str, Path, float | None, list[dict]]] = []
+    default_fit_resolved = fit.resolve()
+    for profile, profile_plans in _plans_by_profile(pending).items():
+        fit_groups: dict[tuple[Path, float | None], list[dict]] = {}
+        for plan in profile_plans:
+            if plan.get("fit"):
+                plan_fit = media_layout.resolve_media_path(media_dir, plan["fit"], subdirs=(media_layout.DATA_DIR,))
+                if not plan_fit.is_file():
+                    raise SystemExit(f"Missing per-clip FIT for {plan['clip']}: {plan_fit}")
+                plan_fit = plan_fit.resolve()
+            else:
+                plan_fit = default_fit_resolved
+            plan_shoe_km = _norm_shoe_km(plan.get("shoe_km_after"))
+            fit_groups.setdefault((plan_fit, plan_shoe_km), []).append(plan)
+        for (group_fit, group_shoe_km), group_plans in fit_groups.items():
+            grouped_renders.append((profile, group_fit, group_shoe_km, group_plans))
+    if pending and (not can_reuse_existing or any_job_invalidated) and manifest_file.is_file():
         # 先撤销旧清单，避免中途失败时把旧参数和新渲染出的半截产物混在一起。
         manifest_file.unlink(missing_ok=True)
-    for profile, profile_plans in _plans_by_profile(pending).items():
+    for profile, group_fit, group_shoe_km, group_plans in grouped_renders:
+        group_hud = dict(hud)
+        if group_shoe_km is not None:
+            group_hud["shoe_km_after"] = group_shoe_km
         argv = overlay_render_argv(
             render_dir=media_dir,
-            clips=list(dict.fromkeys(plan["clip"] for plan in profile_plans)),
+            clips=list(dict.fromkeys(plan["clip"] for plan in group_plans)),
             output_dir=media_dir / "hud-renders" / profile,
-            fit=fit,
-            hud=hud,
+            fit=group_fit,
+            hud=group_hud,
             weather=weather,
             profile=profile,
             jobs=worker_count,
             clock_offset_s=clock_offset_s,
         )
         args = _parse_args(argv)
-        args.alpha_jobs = profile_plans
+        args.alpha_jobs = group_plans
         # 不走 main()：调用方决定墙钟记在 hud-render 还是 final-export。
         rc = _render_main(args)
         if rc:
-            raise SystemExit(f"HUD render failed for profile {profile}")
+            raise SystemExit(f"HUD render failed for profile {profile} fit {group_fit.name}")
     for plan in plans:
         if not plan["dest"].is_file():
             raise SystemExit(f"HUD alpha missing: {plan['dest']}")
