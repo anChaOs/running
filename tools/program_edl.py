@@ -183,7 +183,10 @@ def set_source_sync(table: dict, rows: list[dict]) -> dict:
                 raise ValueError(f"{clip} fit_duration_s must be > 0")
             entry["fit_duration_s"] = dur
         if row.get("shoe_km_after") is not None:
-            entry["shoe_km_after"] = _finite(row["shoe_km_after"], f"{clip} shoe_km_after")
+            km = _finite(row["shoe_km_after"], f"{clip} shoe_km_after")
+            if km < 0:
+                raise ValueError(f"{clip} shoe_km_after must be >= 0")
+            entry["shoe_km_after"] = km
         cleaned.append(entry)
     table["source_sync"] = cleaned
     return table
