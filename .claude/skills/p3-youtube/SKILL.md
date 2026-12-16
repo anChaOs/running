@@ -10,7 +10,7 @@ description: 把本期 upload/ 成片经 GCS（默认）或 Google Drive（手�
 ## 硬规则（不要破）
 
 1. **默认禁止**从用户 Mac 直调 YouTube Data API / Studio 上传视频，除非用户当场明确允许。
-2. **默认通道：`--source gcs`**（Mac `gcloud storage cp` 直传 `gs://<bucket>/staging/<slug>/` → 异步触发 Cloud Run Job → 上传公开 → 设 16:9 封面 → 挂字幕 → 写结果到 `gs://<bucket>/results/<slug>.json` → 立刻删除 `staging/<slug>/`）。
+2. **默认通道：`--source gcs`**（Step 1 `stage_gcs.py` 经 `gcloud storage cp` 上传共享大视频到 `gs://<bucket>/staging/<slug>/` → Step 2 `youtube_cloud.py` 写 `metadata.json` 并异步触发 Cloud Run Job → 上传公开 → 设 16:9 封面 → 挂字幕 → 写结果到 `gs://<bucket>/results/<slug>.json`；GCS 模式默认 `--keep-staging`，由桶 1 天生命周期自动清理，不与 B 站竞态删暂存）。
 3. **手动切换通道：`--source drive`**（复用 `stage_drive_chunks.py` 切块拷进 Google Drive `跑步成片/<slug>/` + `metadata.json` → Drive API 确认稳定 id 与字节数齐全 → 异步触发同一个 Cloud Run Job → 上传成功后将 Drive 暂存移入废纸篓）。
 4. 上传默认 `privacyStatus=public`，除非用户当场改口。
 5. **Drive 暂存完成**只认 Drive API 的稳定 item id 和完整体积；Finder / 本机 `ls`（含 `local-*`）不算拷完。不要在 API 还空时把同一条成片再 `cp` 进去。
@@ -31,11 +31,24 @@ description: 把本期 upload/ 成片经 GCS（默认）或 Google Drive（手�
 2. `episodes/YYYY-MM-DD-slug/plan.md` 已有 `## 标题`、`### YouTube` 简介（不含 `http://`/`https://`）和 `## 标签` 里的 `YouTube 标签`。
 3. 云端设施已初始化（一次）：见 `tools/publish/cloud_yt/README.md`（`auth_oauth.py` + `deploy.sh`，配置落在 `~/Movies/running-content/.yt-cloud/config.json`）。
 
-## 日常触发（默认 GCS；可手动切 Drive）
+## 日常触发（推荐统一编排；也可单跑原子脚本）
 
-### 默认：GCS + Cloud Run Job（推荐，最快且无 Drive 桌面版同步黑盒）
+### 推荐：双平台统一全自动（一步到双链落账）
 
 ```bash
+python tools/publish/publish_cloud.py upload \
+  --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
+# 只发 YouTube：加 --platforms youtube；触发完立刻合盖：加 --no-wait
+```
+
+### 原子脚本单跑（GCS 默认：Step 1 stage → Step 2 YouTube）
+
+```bash
+# Step 1：上传共享视频与素材到 GCS（幂等复用，已传过则跳过）
+python tools/publish/stage_gcs.py upload \
+  --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
+
+# Step 2：触发 YouTube（默认校验 GCS 已就绪；单跑想自动补传可加 --stage）
 python tools/publish/youtube_cloud.py upload \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug
 ```
@@ -49,8 +62,9 @@ python tools/publish/youtube_cloud.py upload \
 ```
 
 说明：
-- 默认 `--async`：云端暂存完并触发 Cloud Run Job 后立刻返回，此时 **Mac 可直接合盖断网**。如需现场等完拿到链接，加 `--wait`。
-- 触发脚本会自动写 `logs/timeline.txt`（`drive-stage` 和 `start youtube-upload`），并在暂存完成后把 `logs/todo.md` 的 `drive` 标为 `done`。跑完立刻读 `logs/todo.md` 核对。
+- `publish_cloud.py upload` 默认全自动轮询结果并落账（且远端任务已异步启动，中途合盖不断传，事后可跑 `publish_cloud.py result` 补拉）。
+- 单跑 `youtube_cloud.py upload` 默认 `--async` 立刻返回，此时 **Mac 可直接合盖断网**；如需现场等完拿到链接，加 `--wait`。
+- `stage_gcs.py` 会自动写 `logs/timeline.txt`（`drive-stage`）并把 `logs/todo.md` 的 `drive` 标为 `done`；单跑 `youtube_cloud.py` 若检测到 GCS 已由外部暂存好也会补标 `drive: done`，并记 `start youtube-upload`。跑完立刻读 `logs/todo.md` 核对。
 
 ## 取回结果并落账
 
