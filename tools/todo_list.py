@@ -48,7 +48,7 @@ STEPS: tuple[tuple[str, str], ...] = (
 # 标成完成之前，这些步骤必须已经是 done（subs 见下面的特例）。
 # hud-render / loudness-measure 只要求预览已完成，不要求字幕确认，校对时可以先做。
 # final-export 仍要字幕 confirmed；缺的透明层和响度由 final_export --confirmed 自己补。
-# cleanup 在 published 之后，等人确认才进废纸篓。
+# cleanup 在 published 之后移入废纸篓，禁止 rm。
 REQUIRES: dict[str, tuple[str, ...]] = {
     "ingest": (),
     "edl": ("ingest",),

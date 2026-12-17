@@ -400,6 +400,106 @@ def test_stage_caching_and_final_export_reuse() -> None:
         assert todo_list.load(media)["final-export"] == "done"
 
 
+def test_xfade_still_source_invalidation_and_words_schema() -> None:
+    from audio.stages import extract_raw_program_wav, probe_duration_s
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        media = root / "2026-01-03-xfade-demo"
+        (media / "raw").mkdir(parents=True)
+        (media / "data").mkdir(parents=True)
+        open_clip = media / "raw" / "2026-01-03-open.mp4"
+        run_clip = media / "raw" / "2026-01-03-run-a.mp4"
+        still_img = media / "data" / "2026-01-03-stats-01.png"
+        _make_synthetic_clip(open_clip, dur_s=2.0)
+        _make_synthetic_clip(run_clip, dur_s=2.0)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=0x112233:s=320x180:d=1",
+                "-frames:v", "1", str(still_img),
+            ],
+            check=True,
+        )
+
+        # Build timeline: open (2s) --xfade 0.2s--> run-a (2s) --wind--> still (1s)
+        table = edl.empty_program("2026-01-03-xfade-demo")
+        edl.set_source_sync(
+            table,
+            [{"clip": "2026-01-03-run-a.mp4", "fit": "2026-01-03-run-data.fit", "offset_s": 0.0}],
+        )
+        edl.upsert_keeps(
+            table,
+            [
+                {"clip": "2026-01-03-open.mp4", "src_start_s": 0.0, "src_end_s": 2.0},
+                {"clip": "2026-01-03-run-a.mp4", "src_start_s": 0.0, "src_end_s": 2.0},
+            ],
+        )
+        still_id = "insert-stats-1"
+        table["program"].append(
+            {
+                "id": still_id,
+                "type": "insert",
+                "clip": "2026-01-03-stats-01.png",
+                "src_start_s": 0.0,
+                "src_end_s": 1.0,
+                "program_start_s": 3.8,
+                "program_end_s": 4.8,
+                "hud": False,
+            }
+        )
+        run_id = table["program"][1]["id"]
+        table["transitions"] = [
+            {"before_id": run_id, "type": "xfade", "duration_s": 0.2},
+            {"before_id": still_id, "type": "wind", "duration_s": 0.23},
+        ]
+        edl.save(media, table)
+
+        ctx = AudioContext.from_media_dir(media)
+        expected_dur = edl.frame_program_duration(table, 30)  # 2.0 + 2.0 - 0.2 + 1.0 = 4.8s
+        assert abs(expected_dur - 4.8) < 1e-6
+        assert ctx.whoosh_seam_frames() == [114], ctx.whoosh_seam_frames()
+
+        out_wav = media / "audio-renders" / "raw-xfade.wav"
+        extract_raw_program_wav(ctx, out_wav)
+        actual_dur = probe_duration_s(out_wav)
+        assert abs(actual_dur - expected_dur) < 0.03, (actual_dur, expected_dur)
+
+        # Tail 0.8s (still image) must be silent
+        sr, pcm = wavfile.read(out_wav)
+        assert sr == 48000
+        tail_rms = float(np.sqrt(np.mean((pcm[-int(0.8 * sr) :].astype(np.float64) / 32768.0) ** 2)))
+        assert tail_rms < 1e-5, f"Still segment not silent: {tail_rms}"
+
+        # Changing xfade duration or replacing source file invalidates signature
+        sig_before = ctx.program_sig
+        table2 = json.loads(json.dumps(table))
+        table2["transitions"][0]["duration_s"] = 0.4
+        assert program_audio_signature(table2, media_dir=media) != sig_before
+
+        # Touch/rewrite source clip with different size -> signature changes
+        _make_synthetic_clip(open_clip, dur_s=2.5)
+        assert program_audio_signature(table, media_dir=media) != sig_before
+
+        # force_align dict words schema {"words": [{"s": ..., "e": ..., "w": ..., "p": ...}]}
+        wf = media / "asr" / "align.words.json"
+        wf.parent.mkdir(parents=True, exist_ok=True)
+        wf.write_text(
+            json.dumps({"words": [{"s": 0.5, "e": 1.1, "w": "今天", "p": 0.98}, {"s": 1.4, "e": 1.9, "w": "跑步", "p": 0.95}]}),
+            encoding="utf-8",
+        )
+        assert load_word_spans(wf) == [(0.5, 1.1), (1.4, 1.9)]
+
+
+def test_recorded_profile_preserved_on_export() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        media, _episode = _stage_tiny_episode(root)
+        bypass = load_audio_spec("raw-bypass")
+        audio_pipeline.run_prep(media, bypass, log_wall=False)
+        assert audio_pipeline.recorded_profile(media) == "raw-bypass"
+
+
 if __name__ == "__main__":
     test_spec_profiles_and_overrides()
     test_engine_registry()
@@ -407,4 +507,6 @@ if __name__ == "__main__":
     test_sniffle_guardrails_synthetic_waveform()
     test_de_event_skips_safely_without_words_json()
     test_stage_caching_and_final_export_reuse()
+    test_xfade_still_source_invalidation_and_words_schema()
+    test_recorded_profile_preserved_on_export()
     print("ok test_audio_pipeline")

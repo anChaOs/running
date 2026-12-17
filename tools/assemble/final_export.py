@@ -2163,11 +2163,10 @@ def _should_use_audio_pipeline(args, media_dir: Path) -> bool:
     )
     if explicit:
         return True
-    from audio import pipeline as audio_pipeline
-
+    # Path check only — do NOT import audio.pipeline (and scipy) when using the legacy ffmpeg path.
     return (
-        audio_pipeline.pipeline_log_path(media_dir).is_file()
-        or audio_pipeline.final_audio_path(media_dir).is_file()
+        (media_dir / "logs" / "audio-pipeline.json").is_file()
+        or (media_dir / "audio-renders" / "program-audio.m4a").is_file()
     )
 
 
@@ -2308,8 +2307,9 @@ def _export_from_program(args, media_dir: Path) -> int:
                 from audio import pipeline as audio_pipeline
                 from audio.spec import load_audio_spec
 
+                chosen_profile = getattr(args, "audio_profile", None) or audio_pipeline.recorded_profile(media_dir)
                 audio_spec = load_audio_spec(
-                    getattr(args, "audio_profile", None),
+                    chosen_profile,
                     no_denoise=bool(getattr(args, "no_denoise", False)),
                     no_de_sniffle=bool(getattr(args, "no_de_sniffle", False)),
                     atten_lim_db=getattr(args, "atten_lim_db", None),

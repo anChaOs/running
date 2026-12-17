@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,10 +17,12 @@ import numpy as np
 from scipy.io import wavfile
 from scipy.signal import butter, sosfiltfilt
 
+import program_edl as edl
+
 from .context import (
     WHOOSH_PEAK_RATIO,
     AudioContext,
-    _snap_frames,
+    is_still_image,
     load_word_spans,
     resolve_clip_path,
 )
@@ -53,38 +56,65 @@ def probe_duration_s(path: Path) -> float:
     return float(raw)
 
 
+def _has_audio_stream(path: Path) -> bool:
+    if is_still_image(path.name):
+        return False
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
+        text=True,
+    ).strip()
+    return bool(raw)
+
+
 def _atomic_move(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".part")
+    tmp = dst.with_name(f"{dst.name}.part.{os.getpid()}")
     shutil.move(str(src), str(tmp))
     tmp.replace(dst)
 
 
 def extract_raw_program_wav(ctx: AudioContext, output_wav: Path) -> StageResult:
-    """Extract frame-accurate 48 kHz stereo raw program audio from logs/program.json (no whoosh)."""
+    """Extract frame-accurate 48 kHz stereo raw program audio via edl.frame_timeline (no whoosh)."""
     t0 = time.monotonic()
-    segs = ctx.table.get("program") or []
-    if not segs:
+    timeline = edl.frame_timeline(ctx.table, ctx.fps)
+    if not timeline:
         raise ValueError("program.json has no program segments")
 
     clip_order: list[str] = []
     clip_to_idx: dict[str, int] = {}
-    for seg in segs:
-        clip = str(seg["clip"])
-        if clip not in clip_to_idx:
-            clip_to_idx[clip] = len(clip_order)
-            clip_order.append(clip)
-
+    clip_silent: dict[str, bool] = {}
     inputs: list[str] = []
-    for clip in clip_order:
+    for sl in timeline:
+        clip = str(sl["clip"])
+        if clip in clip_silent:
+            continue
         clip_path = resolve_clip_path(ctx.media_dir, clip)
         if not clip_path.is_file():
             raise FileNotFoundError(f"Program clip not found: {clip_path}")
-        inputs.extend(["-i", str(clip_path)])
+        if not _has_audio_stream(clip_path):
+            clip_silent[clip] = True
+        else:
+            clip_silent[clip] = False
+            clip_to_idx[clip] = len(clip_order)
+            clip_order.append(clip)
+            inputs.extend(["-i", str(clip_path)])
 
     counts = [0] * len(clip_order)
-    for seg in segs:
-        counts[clip_to_idx[str(seg["clip"])]] += 1
+    for sl in timeline:
+        clip = str(sl["clip"])
+        if not clip_silent[clip]:
+            counts[clip_to_idx[clip]] += 1
 
     fc: list[str] = []
     for idx, cnt in enumerate(counts):
@@ -94,31 +124,45 @@ def extract_raw_program_wav(ctx: AudioContext, output_wav: Path) -> StageResult:
 
     used = [0] * len(clip_order)
     labels: list[str] = []
-    total_frames = 0
-    for i, seg in enumerate(segs):
-        cidx = clip_to_idx[str(seg["clip"])]
-        k = used[cidx]
-        used[cidx] += 1
-        in_lbl = f"[c{cidx}a{k}]" if counts[cidx] > 1 else f"[{cidx}:a]"
-        f0 = _snap_frames(seg["src_start_s"], ctx.fps)
-        f1 = _snap_frames(seg["src_end_s"], ctx.fps)
-        n_f = max(1, f1 - f0)
-        total_frames += n_f
-        s0 = f0 / ctx.fps
-        s1 = f1 / ctx.fps
-        dur = n_f / ctx.fps
+    for i, sl in enumerate(timeline):
+        clip = str(sl["clip"])
+        dur = int(sl["frames"]) / ctx.fps
         lbl = f"[a{i}]"
-        fc.append(
-            f"{in_lbl}atrim=start={s0:.6f}:end={s1:.6f},asetpts=PTS-STARTPTS,"
-            f"aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,"
-            f"aresample=async=1:first_pts=0,apad=whole_dur={dur:.6f},atrim=0:{dur:.6f}{lbl}"
-        )
+        if clip_silent[clip]:
+            fc.append(
+                f"anullsrc=r={ctx.sample_rate}:cl=stereo,atrim=0:{dur:.6f},asetpts=PTS-STARTPTS{lbl}"
+            )
+        else:
+            cidx = clip_to_idx[clip]
+            k = used[cidx]
+            used[cidx] += 1
+            in_lbl = f"[c{cidx}a{k}]" if counts[cidx] > 1 else f"[{cidx}:a]"
+            s0 = float(sl["src_start_s"])
+            s1 = float(sl["src_end_s"])
+            fc.append(
+                f"{in_lbl}atrim=start={s0:.6f}:end={s1:.6f},asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,"
+                f"aresample=async=1:first_pts=0,apad=whole_dur={dur:.6f},atrim=0:{dur:.6f}{lbl}"
+            )
         labels.append(lbl)
 
+    total_frames = int(timeline[-1]["program_start_frame"]) + int(timeline[-1]["frames"])
+    has_xfade = any(int(sl["fade_frames"]) > 0 for sl in timeline[1:])
     if len(labels) == 1:
         fc.append(f"{labels[0]}anull[aout]")
-    else:
+    elif not has_xfade:
         fc.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[aout]")
+    else:
+        cur = labels[0]
+        for i in range(1, len(timeline)):
+            fade_n = int(timeline[i]["fade_frames"])
+            nxt = "[aout]" if i == len(timeline) - 1 else f"[ax{i}]"
+            if fade_n > 0:
+                fade_t = fade_n / ctx.fps
+                fc.append(f"{cur}{labels[i]}acrossfade=d={fade_t:.6f}{nxt}")
+            else:
+                fc.append(f"{cur}{labels[i]}concat=n=2:v=0:a=1{nxt}")
+            cur = nxt
 
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="audio-extract-") as tmp:
@@ -156,7 +200,7 @@ def extract_raw_program_wav(ctx: AudioContext, output_wav: Path) -> StageResult:
         output_path=output_wav,
         cached=False,
         elapsed_s=round(time.monotonic() - t0, 2),
-        metrics={"segments": len(segs), "frames": total_frames, "duration_s": round(total_frames / ctx.fps, 3)},
+        metrics={"segments": len(timeline), "frames": total_frames, "duration_s": round(total_frames / ctx.fps, 3)},
     )
 
 
@@ -471,7 +515,7 @@ def run_sfx_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[s
     """Mix transition whoosh SFX AFTER denoise so wind transitions stay crisp."""
     t0 = time.monotonic()
     seams = ctx.whoosh_seam_frames()
-    if not seams or not ctx.whoosh_path.is_file():
+    if not seams:
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(in_wav, out_wav)
         return StageResult(
@@ -481,6 +525,8 @@ def run_sfx_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[s
             elapsed_s=round(time.monotonic() - t0, 2),
             metrics={"whoosh_count": 0},
         )
+    if not ctx.whoosh_path.is_file():
+        raise FileNotFoundError(f"whoosh.wav not found for wind transition(s): {ctx.whoosh_path}")
 
     peak_s = probe_duration_s(ctx.whoosh_path) * WHOOSH_PEAK_RATIO
     delays = [max(0, round(((sf / ctx.fps) - peak_s) * 1000)) for sf in seams]

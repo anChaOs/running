@@ -23,7 +23,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
    ```bash
    python tools/todo_list.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark <step> done
    ```
-   字幕状态为 `waiting-review` / `aligned` / `confirmed`；标 `confirmed` 必须加 `--confirmed` 且仅限用户明确确认后。改刀点、冷开场、插入或重记 HUD 规格时，脚本会把已勾的准备步骤打回 `pending`。
+   字幕状态为 `waiting-review` / `aligned` / `confirmed`；用户回复「改好了」且对齐质检无硬失败后即可加 `--confirmed` 落账并自动推进。改刀点、冷开场、插入或重记 HUD 规格时，脚本会把已勾的准备步骤打回 `pending`。
 2. **墙钟日志（`logs/timeline.txt` + `logs/failures.md`）**：Asia/Shanghai，`YYYY-MM-DD HH:MM:SS`（不知秒就别编），只追加不改旧行。`START`/`END`/`FAIL` 各一行，失败自动追加 `failures.md`。官方脚本会自动写，无脚本挂钩时用：
    ```bash
    python tools/log_timeline.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug start|end|fail <step>

@@ -44,7 +44,7 @@ class DeepFilterNet3Engine:
         bin_path = find_deep_filter_bin(params.get("binary"))
         if bin_path is None:
             raise FileNotFoundError(
-                "deep-filter binary not found. Install deep-filter-*-aarch64-apple-darwin to "
+                "deep-filter binary not found. Install the DeepFilterNet3 CLI binary for your platform to "
                 "~/Movies/running-content/.models/bin/deep-filter (or set DEEP_FILTER_BIN), "
                 "or run with --no-denoise / --audio-profile raw-bypass."
             )
@@ -66,11 +66,14 @@ class DeepFilterNet3Engine:
             if post_filter:
                 cmd.append("--pf")
             cmd.append(str(input_wav))
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if proc.returncode != 0:
+                err_tail = (proc.stderr or "").strip()[-600:]
+                raise RuntimeError(f"deep-filter failed (rc={proc.returncode}): {err_tail}")
             produced = tmp_out / input_wav.name
             if not produced.is_file():
                 raise RuntimeError(f"deep-filter did not produce expected output: {produced}")
-            tmp_dst = output_wav.with_suffix(".wav.part")
+            tmp_dst = output_wav.with_name(f"{output_wav.name}.part.{os.getpid()}")
             shutil.move(str(produced), str(tmp_dst))
             tmp_dst.replace(output_wav)
 

@@ -1,6 +1,6 @@
 # `tools/audio/` — 声明式音频后期管线
 
-为「边跑边说」路跑口播设计的分层、可插拔、按 Stage 内容哈希缓存的音频后期管线，配置真源在 `tools/export-spec.json` 的 `audio` 节。
+为「边跑边说」路跑口播设计的分层、可插拔、按 Stage 内容哈希缓存的音频后期管线，配置真源在 `tools/export-spec.json` 的 `audio` 节。Python 依赖见 `tools/audio/requirements.txt`（`numpy`、`scipy`），系统依赖为 `ffmpeg`。
 
 ## Stage 顺序
 

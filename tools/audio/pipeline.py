@@ -16,15 +16,18 @@ Workflow split (zero-wait human/agent parallelism):
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 TOOLS_DIR = Path(__file__).resolve().parent.parent
@@ -100,10 +103,32 @@ def _read_manifest(media_dir: Path) -> dict[str, Any] | None:
         return None
 
 
+def recorded_profile(media_dir: Path | str) -> str | None:
+    """Return the profile recorded in logs/audio-pipeline.json, if any."""
+    manifest = _read_manifest(Path(media_dir).expanduser().resolve())
+    if not manifest:
+        return None
+    prof = manifest.get("profile")
+    return str(prof) if prof else None
+
+
+@contextmanager
+def _pipeline_lock(cache_dir: Path) -> Iterator[None]:
+    """Serialize concurrent prep/finalize runs on the same media_dir via flock."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / ".lock"
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 def _write_manifest(media_dir: Path, payload: dict[str, Any]) -> Path:
     p = pipeline_log_path(media_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.part")
+    tmp = p.with_name(f"{p.name}.part.{os.getpid()}")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(p)
     return p
@@ -235,8 +260,9 @@ def run_prep(
         )
 
     with log_timeline.span(md, "audio-prep", enabled=log_wall) as wall:
-        out_path, _sig, results = _run_stages(ctx, sp, PREP_STAGE_NAMES, force=force)
-        manifest_path = _write_manifest(md, _format_manifest("prep", ctx, sp, out_path, results))
+        with _pipeline_lock(ctx.cache_dir):
+            out_path, _sig, results = _run_stages(ctx, sp, PREP_STAGE_NAMES, force=force)
+            manifest_path = _write_manifest(md, _format_manifest("prep", ctx, sp, out_path, results))
         wall.note = f"profile={sp.profile}"
     return PipelineRun(
         mode="prep",
@@ -296,13 +322,14 @@ def run_finalize(
 
     all_names = PREP_STAGE_NAMES + FINALIZE_STAGE_NAMES
     with log_timeline.span(md, "loudness-measure", enabled=log_wall) as wall:
-        produced, _sig, results = _run_stages(ctx, sp, all_names, force=force)
-        if produced != out_m4a:
-            out_m4a.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out_m4a.with_suffix(".m4a.part")
-            tmp.write_bytes(produced.read_bytes())
-            tmp.replace(out_m4a)
-        manifest_path = _write_manifest(md, _format_manifest("finalize", ctx, sp, out_m4a, results))
+        with _pipeline_lock(ctx.cache_dir):
+            produced, _sig, results = _run_stages(ctx, sp, all_names, force=force)
+            if produced != out_m4a:
+                out_m4a.parent.mkdir(parents=True, exist_ok=True)
+                tmp = out_m4a.with_name(f"{out_m4a.name}.part.{os.getpid()}")
+                tmp.write_bytes(produced.read_bytes())
+                tmp.replace(out_m4a)
+            manifest_path = _write_manifest(md, _format_manifest("finalize", ctx, sp, out_m4a, results))
         if mark_todo and todo_list.todo_path(md).is_file():
             todo_list.mark(md, "loudness-measure", "done")
         wall.note = f"profile={sp.profile}"
@@ -381,7 +408,7 @@ def run_ab(
             words_slice.write_text(json.dumps(shifted_words), encoding="utf-8")
 
         for idx, prof in enumerate(profiles):
-            sp = load_audio_spec(prof, bgm_path=bgm_path if prof.endswith("+bgm") else None)
+            sp = load_audio_spec(prof, bgm_path=bgm_path)
             sub_dir = tmp_dir / f"p{idx}"
             sub_dir.mkdir()
             ctx_s = AudioContext(

@@ -21,6 +21,11 @@ import program_edl as edl  # noqa: E402
 AUDIO_RENDERS_DIR = "audio-renders"
 WHOOSH_PEAK_RATIO = 0.42
 WHOOSH_PATH = TOOLS_DIR / "assemble" / "sfx" / "whoosh.wav"
+STILL_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def is_still_image(clip: str) -> bool:
+    return Path(clip).suffix.lower() in STILL_EXTS
 
 
 def audio_renders_dir(media_dir: Path | str) -> Path:
@@ -31,27 +36,57 @@ def _snap_frames(seconds: float, fps: int) -> int:
     return max(0, int(round(float(seconds) * fps)))
 
 
-def program_audio_signature(table: dict[str, Any], fps: int = 30) -> str:
-    """Stable hash of the program audio cuts + wind transition seams.
+def program_audio_signature(
+    table: dict[str, Any],
+    fps: int = 30,
+    *,
+    media_dir: Path | str | None = None,
+    whoosh_path: Path | None = WHOOSH_PATH,
+) -> str:
+    """Stable hash of program audio timeline (via frame_timeline), wind/xfade seams, and source identity.
 
     Does NOT depend on HUD overlays, image overlays, or subtitle text.
-    Any cut, cold open, insert, or wind-seam change invalidates the signature.
+    Any cut, cold open, insert, xfade/wind change, or replaced source file invalidates the signature.
     """
+    timeline = edl.frame_timeline(table, fps)
     segs = [
         [
-            str(seg.get("id", "")),
-            str(seg.get("clip", "")),
-            _snap_frames(seg["src_start_s"], fps),
-            _snap_frames(seg["src_end_s"], fps),
+            str(sl.get("id", "")),
+            str(sl.get("clip", "")),
+            int(sl["src_start_frame"]),
+            int(sl["src_end_frame"]),
+            int(sl["fade_frames"]),
         ]
-        for seg in table.get("program", [])
+        for sl in timeline
     ]
     winds = sorted(
         str(t.get("before_id", ""))
-        for t in table.get("transitions", [])
-        if t.get("type") == "wind"
+        for t in edl.wind_transitions(table)
     )
-    payload = {"fps": fps, "segments": segs, "winds": winds}
+    sources: list[list[Any]] = []
+    if media_dir is not None:
+        md = Path(media_dir).expanduser().resolve()
+        seen_clips: set[str] = set()
+        for sl in timeline:
+            clip = str(sl["clip"])
+            if clip in seen_clips:
+                continue
+            seen_clips.add(clip)
+            p = resolve_clip_path(md, clip)
+            if p.is_file():
+                st = p.stat()
+                sources.append([clip, st.st_size, st.st_mtime_ns])
+    whoosh_sig: list[int] | None = None
+    if winds and whoosh_path is not None and whoosh_path.is_file():
+        wst = whoosh_path.stat()
+        whoosh_sig = [wst.st_size, wst.st_mtime_ns]
+    payload = {
+        "fps": fps,
+        "segments": segs,
+        "winds": winds,
+        "sources": sources,
+        "whoosh": whoosh_sig,
+    }
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -141,31 +176,25 @@ class AudioContext:
             sample_rate=sample_rate,
             abitrate=abitrate,
             cache_dir=cdir,
-            program_sig=program_audio_signature(tbl, fps=fps),
+            program_sig=program_audio_signature(tbl, fps=fps, media_dir=md),
             words_path=wp,
             words_sig=words_signature(wp),
         )
 
     def whoosh_seam_frames(self) -> list[int]:
-        wind_before_ids = {
-            t["before_id"]
-            for t in self.table.get("transitions", [])
-            if t.get("type") == "wind"
-        }
-        seams: list[int] = []
-        total_frames = 0
-        for seg in self.table.get("program", []):
-            if seg.get("id") in wind_before_ids:
-                seams.append(total_frames)
-            f0 = _snap_frames(seg["src_start_s"], self.fps)
-            f1 = _snap_frames(seg["src_end_s"], self.fps)
-            total_frames += max(1, f1 - f0)
-        return seams
+        wind_before_ids = {str(t["before_id"]) for t in edl.wind_transitions(self.table)}
+        if not wind_before_ids:
+            return []
+        timeline = edl.frame_timeline(self.table, self.fps)
+        return [
+            int(sl["program_start_frame"])
+            for sl in timeline[1:]
+            if str(sl["id"]) in wind_before_ids and not int(sl["fade_frames"])
+        ]
 
     def total_frames(self) -> int:
-        total = 0
-        for seg in self.table.get("program", []):
-            f0 = _snap_frames(seg["src_start_s"], self.fps)
-            f1 = _snap_frames(seg["src_end_s"], self.fps)
-            total += max(1, f1 - f0)
-        return total
+        timeline = edl.frame_timeline(self.table, self.fps)
+        if not timeline:
+            return 0
+        last = timeline[-1]
+        return int(last["program_start_frame"]) + int(last["frames"])
