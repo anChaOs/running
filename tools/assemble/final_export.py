@@ -691,6 +691,22 @@ def main(argv: list[str] | None = None) -> int:
         help="补画 HUD 透明层的并行路数，默认 2。不改变确认导出的分段编码。"
         "16GB 机器保持默认；不要把路数开到把内存占满",
     )
+    parser.add_argument(
+        "--audio-profile",
+        default=None,
+        help="启用 tools/audio 管线并指定 profile（如 outdoor-run / outdoor-gentle / indoor-talk / raw-bypass）",
+    )
+    parser.add_argument(
+        "--no-audio-pipeline",
+        action="store_true",
+        help="强制走旧版纯 ffmpeg 混音，即使 audio-renders/ 已准备就绪",
+    )
+    parser.add_argument("--no-denoise", action="store_true", help="音频管线开关：关闭 AI 降噪段")
+    parser.add_argument("--no-de-sniffle", action="store_true", help="音频管线开关：关闭高频柔化吸鼻段")
+    parser.add_argument("--atten-lim-db", type=float, default=None, help="覆盖降噪最大衰减 dB（如 12 或 8）")
+    parser.add_argument("--bgm", default=None, help="可选 BGM 文件路径（启用 bgm 段）")
+    parser.add_argument("--bgm-lufs", type=float, default=None, help="覆盖 BGM 目标响度 LUFS（默认 -33）")
+    parser.add_argument("--words", default=None, help="显式指定词级时间戳 words.json（用于吸鼻词级保护）")
     args = parser.parse_args(argv)
     try:
         sys.stdout.reconfigure(line_buffering=True)
@@ -2138,6 +2154,22 @@ def _reject_program_source(name: str) -> None:
         raise SystemExit(f"program timeline cannot use encoded intermediate: {name}")
 
 
+def _should_use_audio_pipeline(args, media_dir: Path) -> bool:
+    if getattr(args, "no_audio_pipeline", False):
+        return False
+    explicit = any(
+        getattr(args, field, None)
+        for field in ("audio_profile", "no_denoise", "no_de_sniffle", "atten_lim_db", "bgm", "bgm_lufs", "words")
+    )
+    if explicit:
+        return True
+    # Path check only — do NOT import audio.pipeline (and scipy) when using the legacy ffmpeg path.
+    return (
+        (media_dir / "logs" / "audio-pipeline.json").is_file()
+        or (media_dir / "audio-renders" / "program-audio.m4a").is_file()
+    )
+
+
 def _export_from_program(args, media_dir: Path) -> int:
     import final_qc
     import render_running_hud as hud
@@ -2270,7 +2302,48 @@ def _export_from_program(args, media_dir: Path) -> int:
                 _start_audio(parsed)
                 return True
 
-            if loudness_reusable(saved, table):
+            use_audio_pipeline = _should_use_audio_pipeline(args, media_dir)
+            if use_audio_pipeline:
+                from audio import pipeline as audio_pipeline
+                from audio.spec import load_audio_spec
+
+                chosen_profile = getattr(args, "audio_profile", None) or audio_pipeline.recorded_profile(media_dir)
+                audio_spec = load_audio_spec(
+                    chosen_profile,
+                    no_denoise=bool(getattr(args, "no_denoise", False)),
+                    no_de_sniffle=bool(getattr(args, "no_de_sniffle", False)),
+                    atten_lim_db=getattr(args, "atten_lim_db", None),
+                    bgm_path=getattr(args, "bgm", None),
+                    bgm_lufs=getattr(args, "bgm_lufs", None),
+                )
+                words_arg = getattr(args, "words", None)
+                audio_path = audio_pipeline.final_audio_path(media_dir)
+                if audio_pipeline.final_audio_reusable(media_dir, audio_spec, table=table, words_path=words_arg):
+                    print(
+                        f"Audio pipeline reused profile={audio_spec.profile} ({audio_path.name})",
+                        flush=True,
+                    )
+                    if not args.dry_run:
+                        todo_list.mark(media_dir, "loudness-measure", "done")
+                elif args.dry_run:
+                    print(
+                        f"would finalize audio pipeline profile={audio_spec.profile} -> {audio_path}",
+                        flush=True,
+                    )
+                else:
+                    print(f"Audio pipeline finalizing profile={audio_spec.profile}...", flush=True)
+                    run = audio_pipeline.run_finalize(
+                        media_dir,
+                        audio_spec,
+                        words_path=words_arg,
+                        mark_todo=True,
+                        log_wall=False,
+                    )
+                    for warn in run.warnings:
+                        print(f"[audio warning] {warn}", flush=True)
+                    audio_path = run.output_path
+                    print(f"Audio pipeline ready: {audio_path.name}", flush=True)
+            elif loudness_reusable(saved, table):
                 reused = saved["measured"] if saved is not None else None
                 print(f"Loudnorm pass 1 reused I={reused['input_i']}", flush=True)
                 if not args.dry_run:
@@ -2306,7 +2379,7 @@ def _export_from_program(args, media_dir: Path) -> int:
                 measure_proc._stderr_thread = reader  # type: ignore[attr-defined]
             try:
                 for index, seg in enumerate(segments):
-                    if not args.dry_run:
+                    if not args.dry_run and not use_audio_pipeline:
                         _consume_measure()
                     seg_path = work_dir / f"seg-{index:03d}.mp4"
                     cmd = confirmed_segment_cmd(
@@ -2325,12 +2398,13 @@ def _export_from_program(args, media_dir: Path) -> int:
                         _run_segment_encode(
                             cmd, f"segment {index + 1}/{len(segments)}", companions=_companions(),
                         )
-                        if audio_proc is not None and audio_proc.returncode not in (0, None):
-                            raise subprocess.CalledProcessError(audio_proc.returncode, audio_cmd or [])
-                        _consume_measure()
+                        if not use_audio_pipeline:
+                            if audio_proc is not None and audio_proc.returncode not in (0, None):
+                                raise subprocess.CalledProcessError(audio_proc.returncode, audio_cmd or [])
+                            _consume_measure()
                         _require_segment_frames(seg_path, seg.frames, first=(index == 0))
                     segment_paths.append(seg_path)
-                if not args.dry_run:
+                if not args.dry_run and not use_audio_pipeline:
                     if measure_proc is not None and measure_proc.poll() is None:
                         _watch_primary(measure_proc, "loudness-measure", [])
                     _consume_measure()

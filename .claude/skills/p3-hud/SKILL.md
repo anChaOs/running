@@ -1,6 +1,6 @@
 ---
 name: p3-hud
-description: 先把跑鞋、天气和透明层规格记进 logs/program.json（--record-only），不渲未剪原片；时间表冻结后用 --prep-alpha 直接画留下区间的透明层（8 核 -j 6），与字幕校对并行。用户说 HUD、叠加数据、overlay 时用。封面走 p3-cover，可并行。
+description: 先把跑鞋、天气和透明层规格记进 logs/program.json（--record-only），不渲未剪原片；时间表冻结后用 --prep-alpha 直接画留下区间的透明层，与字幕校对和音频降噪并行。用户说 HUD、叠加数据、overlay 时用。封面走 p3-cover，可并行。
 ---
 
 # HUD
@@ -49,15 +49,14 @@ python tools/hud/render_running_hud.py \
 
 跑完核对 `logs/todo.md`（`hud-record: done`；重记规格时 `hud-render` 会被打回 `pending`）。`--record-only` 不记 `hud-render` 墙钟。
 
-## 阶段二：交出字幕初稿后画透明层（`hud-render`）
+## 阶段二：时间表冻结后画透明层（`hud-render`）
 
-`logs/program.json` 已 `frozen`、`preview: done` 且**优先独享 CPU 跑完 `draft_subs.py` 交出 `subtitles.txt`（`subs: waiting-review`）时**，**立刻并行启动**（与用户校对字幕并行，不要抢在转写初稿前占满 CPU；8 核用 `-j 6`，核少拿掉 `-j` 默认 2）：
+`logs/program.json` 已 `frozen` 且 `preview: done` 后，可与多模态转写/字幕校对及音频降噪 `prep` 在后台并行执行（按本机核数自选 `-j`，离线 Whisper 走本机 CPU 时等初稿写完再起即可）：
 
 ```bash
 python tools/hud/render_running_hud.py \
   --media-dir ~/Movies/running-content/YYYY-MM-DD-slug \
-  --prep-alpha \
-  -j 6
+  --prep-alpha
 ```
 
 脚本直接写出 `hud-renders/<profile>/*-hud-alpha.mov` 与清单 `logs/hud-alpha.json`（已对上的直接复用），自动记 `hud-render` 墙钟并标 `logs/todo.md` 的 `hud-render: done`。若未提前跑或表已变，`final_export.py --confirmed` 会自动补画。

@@ -17,7 +17,7 @@ description: 核对审片播放清单或对最终成片抽帧验收（final-qc�
     python tools/todo_list.py \
       --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark final-qc done
     ```
-    标完核对 `logs/todo.md`（`final-qc: done`），**立刻停下等用户审片并说「可以发了」**（清单等待点；不要在这里提前打包）。
+    标完直接进入 `/p3-publish` 自动打包与发布（发现画面、字幕或接缝异常才停下修）。
 
 ## 抽帧命令（只对最终片，不抽不存在的预览 mp4）
 
@@ -31,5 +31,5 @@ ffmpeg -y -ss <秒> -i ~/Movies/running-content/YYYY-MM-DD-slug/YYYY-MM-DD-run-f
 
 ## 完成后
 
-- 还没字幕：`/p3-subs`（先跑完 `draft_subs.py` 交出初稿 `subs: waiting-review`，再立刻并行 `--prep-alpha -j 6` 与 `--measure-only`）。
-- 最终片抽帧通过、`final-qc: done`：等用户说「可以发了」，再走 `/p3-publish`。
+- 还没字幕：`/p3-subs`（初稿 `subs: waiting-review` 立刻停门，后台并行 HUD 透明层与音频降噪）。
+- 最终片抽帧通过、`final-qc: done`：直接走 `/p3-publish`。

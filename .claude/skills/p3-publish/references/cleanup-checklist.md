@@ -29,6 +29,7 @@
 | `close-stats` 等渲染中间件 | 叠了数据的 close 中间件、其它可再生成的渲染产物 |
 | 剪过的 `open` / `close` | **仅当**已有对应 `open-raw` / `close-raw` 时删；没有 `-raw` 则上面 KEEP 已要求保留 |
 | `hud-renders/` | HUD preview / 透明层；可再跑 `p3-hud` |
+| `audio-renders/` | 音频降噪分段缓存与 `program-audio.m4a`；可再跑 `tools/audio/pipeline.py` |
 | `asr/` | 转写中间产物 |
 | `qc/` | 抽帧核对图 |
 | `cover-candidates/` / `cover-work/` | 封面候选帧与抠图工作目录 |
@@ -40,7 +41,6 @@
 
 ## 流程（PROCESS）
 
-1. **先列清单再动手。** 用 `du -sh` / `ls -lh` 列出拟删项与拟留项及体积，报给用户确认。`YYYY-MM-DD-review-preview.edl` 放在 KEEP。用户没明确同意前不要删，也不要标 `cleanup: done`。列完核对 `logs/todo.md`（`published: done`，`cleanup: pending`）。
-2. **进废纸篓，禁止 `rm`。** 在 macOS 上把确认要删的路径 **move 进废纸篓**（`mv … ~/.Trash/`，或 `trash` CLI）。同名冲突时先改名再移入。
-3. 清完把实际移入废纸篓的路径与腾出的体积报给用户，然后 `todo_list.py mark cleanup done` 并核对 `logs/todo.md`。
-4. 这里**不要**整夹归档或删掉整个媒体目录；满 7 天整夹搬走走 `p3-archive`。
+1. **只进废纸篓，禁止 `rm`。** 按上面 KEEP / DELETE 清单，把确认可清的临时目录/文件移入 `~/.Trash/`（同名冲突先改名再移），严禁动 KEEP 项（含 `raw/`、`upload/`、`covers/`、`preview/*.edl`、`stills/`、`data/`、`logs/`、`publish-report.html`）。
+2. 移完后执行 `todo_list.py mark cleanup done`，把实际移入废纸篓的项与腾出的体积报给用户（若用户事先要求先审清单再清，则先列体积等确认）。
+3. 这里**不要**整夹归档或删掉整个媒体目录；满 7 天整夹搬走走 `p3-archive`。

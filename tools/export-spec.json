@@ -30,5 +30,102 @@
     "integrated_lufs": -16,
     "true_peak_db": -1.5,
     "lra": 7
+  },
+  "audio": {
+    "default_profile": "outdoor-run",
+    "profiles": {
+      "outdoor-run": {
+        "description": "日常马路边跑边说：温和压大车(-12dB) + 不抬静音动态压缩 + 词级保护高频柔化吸鼻",
+        "stages": [
+          {
+            "name": "denoise",
+            "enabled": true,
+            "engine": "deepfilternet3",
+            "atten_lim_db": 12.0
+          },
+          {
+            "name": "dynamics",
+            "enabled": true,
+            "highpass_hz": 90,
+            "compressor": {
+              "threshold_db": -22.0,
+              "ratio": 2.5,
+              "attack_ms": 10.0,
+              "release_ms": 150.0,
+              "makeup_db": 2.0
+            }
+          },
+          {
+            "name": "de_event",
+            "enabled": true,
+            "targets": ["sniffle"],
+            "crossover_hz": 1300,
+            "atten_db": -15.0,
+            "fade_ms": 40.0,
+            "word_gap_s": 0.08,
+            "word_pad_left_s": 0.045,
+            "word_pad_right_s": 0.070,
+            "min_dur_s": 0.10,
+            "max_dur_s": 0.75,
+            "hf_low_hz": 1500,
+            "hf_high_hz": 7000,
+            "lf_low_hz": 120,
+            "lf_high_hz": 800,
+            "local_bg_mult": 1.9,
+            "min_hi_rms": 0.0018,
+            "min_hf_ratio": 0.60,
+            "warn_ratio": 0.20
+          },
+          {
+            "name": "sfx",
+            "enabled": true,
+            "whoosh_volume": 0.95
+          },
+          {
+            "name": "bgm",
+            "enabled": false,
+            "path": null,
+            "target_lufs": -33.0,
+            "highpass_hz": 80,
+            "lowpass_hz": 9000,
+            "voice_scoop_hz": 1600,
+            "voice_scoop_db": -4.0,
+            "fade_in_s": 1.2,
+            "fade_out_s": 1.5
+          },
+          {
+            "name": "loudnorm",
+            "enabled": true,
+            "integrated_lufs": -16.0,
+            "true_peak_db": -1.5,
+            "lra": 7.0
+          }
+        ]
+      },
+      "outdoor-gentle": {
+        "description": "更克制户外降噪(-8dB) + 轻度吸鼻柔化(-12dB)",
+        "inherits": "outdoor-run",
+        "overrides": {
+          "denoise": { "atten_lim_db": 8.0 },
+          "de_event": { "atten_db": -12.0 }
+        }
+      },
+      "indoor-talk": {
+        "description": "室内或极安静环境：轻降噪(-10dB)，关闭吸鼻检测",
+        "inherits": "outdoor-run",
+        "overrides": {
+          "denoise": { "atten_lim_db": 10.0 },
+          "de_event": { "enabled": false }
+        }
+      },
+      "raw-bypass": {
+        "description": "关闭 AI 降噪与去吸鼻，仅保留无静音抬升压缩、转场音效与两遍响度",
+        "inherits": "outdoor-run",
+        "overrides": {
+          "denoise": { "enabled": false },
+          "de_event": { "enabled": false }
+        }
+      }
+    }
   }
 }

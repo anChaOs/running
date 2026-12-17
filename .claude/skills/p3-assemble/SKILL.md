@@ -33,13 +33,8 @@ python tools/assemble/preview_episode.py \
 
 预览用于听旁白和检查是否缺段（接缝、HUD、贴图和烧字在最终片上抽帧）。确认无明显缺段后在 `assets.md` 写 `preview: done`、`qc: done`（仅代表审片核对，不代表字幕确认）。
 
-> 下一步走 `/p3-subs` 转写与校对（对口型前冻结时间表，期间立刻并行跑 `--prep-alpha -j 6` 与 `--measure-only`）。
+> 下一步走 `/p3-subs` 转写与校对（交稿停门期间后台并行跑 HUD 透明层与音频降噪 `prep`）。
 
-## 可选：成片后无损混入 BGM
+## 可选：加 BGM
 
-用户需要给最终成片加 BGM 时，在 `final_export.py --confirmed` 之后单独处理音频轨，**严禁重编码视频流**：
-
-- 用 `-c:v copy -c:a aac -b:a 192k -movflags +faststart` 混音，尾部接 `alimiter` 压真峰值 `<= -1.0 dBTP`，保持全片约 `-16 LUFS`。
-- **防止户外跑步/人群声把 BGM 压死**：不能只看标称 `volume`，必须用 `ebur128` 实测闪避后的 `bgm_ducked` 实际响度——嘈杂跑步段目标 **`-28 ~ -30 LUFS`**（比 `-16 LUFS` 主轨低 `12–14 dB`），安静口播段目标 **`-30 ~ -32 LUFS`**；侧链支路先过 `highpass=f=300,lowpass=f=3000` 并抬高阈值（如 `threshold=0.15`），避免 `dynaudnorm` 抬高的脚步/风声/人群声全程误触发闪避。
-- 比赛 Vlog 中含现场音乐的段落（奏国歌、赛道加油歌、终点冲刺音响）默认**不加 BGM**，保留原生现场氛围。
-- 替换正式成片前，截取跑中 BGM 段、安静 BGM 段与留白现场音段各 10–15s MP3 实际试听确认平衡。
+常规口播加 BGM 优先走 `tools/audio/pipeline.py --bgm <音频>`（在响度校准前完成混音与频段让路）。若需对已导出成片临时补 BGM 或比赛现场分段混音，可在成片后用 `-c:v copy -c:a aac -b:a 192k` 无损换轨，保持全片约 `-16 LUFS`、真峰值 `<= -1.0 dBTP`，含现场音乐段落留白，替换前抽段试听。

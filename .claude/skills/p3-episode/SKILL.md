@@ -23,17 +23,16 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
    ```bash
    python tools/todo_list.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug mark <step> done
    ```
-   字幕状态为 `waiting-review` / `aligned` / `confirmed`；标 `confirmed` 必须加 `--confirmed` 且仅限用户明确确认后。改刀点、冷开场、插入或重记 HUD 规格时，脚本会把已勾的准备步骤打回 `pending`。
+   字幕状态为 `waiting-review` / `aligned` / `confirmed`；用户回复「改好了」且对齐质检无硬失败后即可加 `--confirmed` 落账并自动推进。改刀点、冷开场、插入或重记 HUD 规格时，脚本会把已勾的准备步骤打回 `pending`。
 2. **墙钟日志（`logs/timeline.txt` + `logs/failures.md`）**：Asia/Shanghai，`YYYY-MM-DD HH:MM:SS`（不知秒就别编），只追加不改旧行。`START`/`END`/`FAIL` 各一行，失败自动追加 `failures.md`。官方脚本会自动写，无脚本挂钩时用：
    ```bash
    python tools/log_timeline.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug start|end|fail <step>
    ```
-   步名：`scaffold` `ingest` `shoes` `cover` `hud-render` `review-preview` `draft-subs` `force-align` `final-export` `pack-upload` `drive-stage` `youtube-upload` `bilibili-upload` `published`（`p3-qc` 不单记）。
-3. **唯三人工等待点**（其它步骤不要停下来等确认；封面确认、打开审片预览、必听硬失败都不是等待点）：
-   - `subs: waiting-review`：字幕初稿写完立刻停，等人改错字和换行（期间立刻并行跑 HUD 透明层和响度测量）；用户确认且 `subs: confirmed` 之前禁止 `final_export.py --confirmed`。
-   - `final-qc: done`：抽帧通过后停，等用户说「可以发了」再打包或发布。
-   - `published: done` 后 `cleanup: pending`：先列 KEEP/DELETE 体积表，用户确认后才能移入废纸篓（禁止 `rm`）并标 `cleanup: done`。
-4. **不经同意不开播放器或编辑器（硬规则）**：未经用户明确说「打开」或同意当次询问，禁止启动 IINA / mpv / TextEdit / 预览器（未经同意播放会吓到人）。先问要不要打开 `subtitles.txt` 和审片预览，他只点一样就只开那样。同意后命令：
+   步名：`scaffold` `ingest` `shoes` `cover` `hud-render` `audio-prep` `review-preview` `draft-subs` `force-align` `final-export` `pack-upload` `drive-stage` `youtube-upload` `bilibili-upload` `published`（`p3-qc` 不单记）。
+3. **唯二人工节点**（其余步骤无阻塞就自动推进到底；异常或硬失败才停）：
+   - **封面定稿**：`p3-cover` 出候选供挑选，选定后展开三比例（与主链并行，不阻塞后续）。
+   - **字幕改稿完成**：`subs: waiting-review` 初稿写完立刻停门，期间后台并行跑 HUD 透明层与音频降噪；用户改完后若无硬失败，自动推进对齐、音频收尾、导出、抽帧 QC、打包发布、合并 episode PR、同步复盘并清临时。
+4. **打开应用约定**：不经同意不开音视频播放器（避免突然出声）。唯一默认自动打开：**发布打包完成后自动用 Typora 打开 `plan.md`**，方便用户对照发抖音，同时并发自动发 YouTube 和 B 站。需开编辑器或审片预览时先问用户，同意后：
    ```bash
    open -a TextEdit episodes/YYYY-MM-DD-slug/subtitles.txt   # .md 用 open -a Typora <path.md>
    iina --no-stdin ~/Movies/running-content/YYYY-MM-DD-slug/preview/YYYY-MM-DD-review-preview.edl
@@ -49,18 +48,15 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
   p3-scaffold → episodes/YYYY-MM-DD-slug/ + 媒体目录 logs/todo.md（全 pending）
   p3-ingest   → open/run-*/close + FIT；锁原片↔FIT，句间刀只写 logs/program.json
   p3-shoes    → -sn / -sk
-  p3-hud      → --record-only（鞋/天气/规格入表，不渲未剪预览） ∥ p3-cover（三比例封面）
+  p3-hud      → --record-only ∥ p3-cover（【人工①】选定封面后展开三比例）
   冷开场 / 贴图 / 插入入表（layout: done）
-  p3-assemble → 按 program.json 写 review-preview.edl（不编预览 mp4）
-  p3-subs     → 转写；冻结时间表；waiting-review 停
-  [并行] 用户校对字幕 ∥ render_running_hud.py --prep-alpha -j 6 ∥ final_export.py --measure-only
-  用户确认字幕（subs: confirmed）
-  final_export.py --confirmed → 唯一最终编码，产出 YYYY-MM-DD-run-final.mp4
-  p3-qc       → 抽帧核对（final-qc: done）→ 等用户说「可以发了」
-  pack_upload.py → upload/ → （可选）p3-bilibili ∥ p3-youtube
-  双链齐 → p3-publish（写链接 / published / squash 合 episode PR）
-         → p3-publish-report（单屏 HTML + 统一同步 Google Drive running-retrospect/）
-         → p3-publish 清临时确认（移废纸篓 → cleanup: done）
+  p3-assemble → 写 review-preview.edl（不编预览 mp4）
+  p3-subs     → 转写；冻结时间表；waiting-review 立刻交稿停门
+  [并行] 【人工②】用户改字幕 ∥ 后台 HUD 透明层 ∥ 音频降噪 prep
+  用户改完 → 自动推进：force_align → audio finalize → check_subs → SRT & plan.md
+  → final_export.py --confirmed → p3-qc 抽帧验收
+  → pack_upload.py → 自动打开 plan.md（供发抖音）∥ 自动上传 B 站 & YouTube
+  → 双链齐 → published / squash 合 episode PR → 发布报告 & 同步 Google Drive → 临时移入废纸篓（cleanup: done）
 ```
 
 ## 时间表、过渡与贴图
@@ -94,11 +90,11 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 | 只做 HUD | `run-*` + FIT + `-sk` + `source_sync` | `p3-shoes` → `p3-hud` |
 | 只做预览 | `logs/program.json`（`layout: done`） | `p3-assemble` |
 | 只做字幕 | `review-preview.edl` 且刀点定稿 | `p3-subs` |
-| 冻结后准备 | 时间表冻结且 `preview: done` | `render_running_hud.py --prep-alpha -j 6` ∥ `final_export.py --measure-only` |
-| 最终导出 | `subs: confirmed` 且时间表冻结 | `final_export.py --confirmed` |
+| 冻结后准备 | 时间表冻结且 `preview: done` | HUD `--prep-alpha` ∥ `tools/audio/pipeline.py prep`（对齐后 `finalize`） |
+| 最终导出 | `subs: confirmed` 且时间表冻结 | `final_export.py --confirmed`（自动复用 `audio-renders/program-audio.m4a`） |
 | 再核对 | 审片清单或最终片 | `p3-qc` |
 | 投 B 站 / YouTube | `pack-upload: done` | `p3-bilibili` / `p3-youtube` |
-| 发布收尾 / 清临时 | 「可以发了」打包；双链齐再 `published` | `p3-publish` |
+| 发布收尾 / 清临时 | `final-qc: done` 自动打包并开 `plan.md`；双链齐自动收尾 | `p3-publish` |
 | 发布报告 | `published: done` | `p3-publish-report` |
 | 只换封面 | 自拍 + 封面句 | `p3-cover` |
 | 剪映短片 | HUD alpha | `p3-jianying` |
@@ -118,4 +114,4 @@ python tools/assemble/final_export.py \
   --confirmed
 ```
 
-跑完核对 `logs/todo.md`（`final-export: done`，`final-qc: pending`），转 `/p3-qc` 抽帧通过并标 `final-qc: done` 后停下，等用户说「可以发了」。
+跑完核对 `logs/todo.md`（`final-export: done`），转 `/p3-qc` 抽帧通过后直接进入 `/p3-publish`。

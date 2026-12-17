@@ -20,17 +20,16 @@
 
 ```text
 p3-library / p3-topic / p3-scaffold
-  → ingest（锁原片↔FIT，句间刀只记表）→ shoes → hud 记录 ∥ cover
+  → ingest（锁原片↔FIT，句间刀只记表）→ shoes → hud 记录 ∥ cover（【人工①】封面定稿）
   → 冷开场 / 贴图 / 插入入表
-  → p3-assemble（按表出低成本预览）
-  → p3-subs（对口型前冻结时间表）
-  → 冻结后：用户校对字幕 ∥ `--prep-alpha`（8 核 `-j 6`，默认 2）∥ 可选 `--measure-only`
-  → 确认字幕
-  → final_export.py --confirmed（唯一最终编码）
-  → p3-qc（final-qc done 后等「可以发了」）→ pack_upload.py → （可选）p3-bilibili ∥ p3-youtube
-  → p3-publish → p3-publish-report（一并同步 Google Drive）→ 清临时确认
+  → p3-assemble（按表写 review-preview.edl）
+  → p3-subs（冻结时间表，waiting-review 立刻交稿停门）
+  → 并行：【人工②】用户改字幕 ∥ 后台 HUD --prep-alpha ∥ 音频降噪 prep
+  → 改完自动推进：force_align → audio finalize → check_subs → SRT & plan.md
+  → final_export.py --confirmed → p3-qc（抽帧通过直接衔接发布）
+  → p3-publish（打包 → 自动开 plan.md 供发抖音 ∥ 云端发 B 站 & YouTube → 双链齐自动 published / 合 episode PR / 发布报告同步 Drive / 临时移废纸篓）
 ```
 
 最终导出不读取 HUD preview、review preview 或 close-stats 视频。`assemble_episode.py --ass`、`burn_ass.py`、`loudness_only.py` 是历史旁路，不属于新流程。仓库只跟踪 `subtitles.txt`；SRT/ASS 是生成物。
 
-时间表是媒体目录 `logs/program.json`。进度清单是 `logs/todo.md`，和 `logs/timeline.txt` 一起写到 `cleanup`。操作以 `p3-episode` 为准。
+时间表是媒体目录 `logs/program.json`。进度清单是 `logs/todo.md`，和 `logs/timeline.txt` 一起写到 `cleanup`。具体操作与规则一律以 `.claude/skills/p3-episode/SKILL.md` 及各 skill 为准。
