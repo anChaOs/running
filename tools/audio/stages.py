@@ -1,0 +1,722 @@
+"""Declarative audio post-processing stages with pure-function contracts."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.io import wavfile
+from scipy.signal import butter, sosfiltfilt
+
+from .context import (
+    WHOOSH_PEAK_RATIO,
+    AudioContext,
+    _snap_frames,
+    load_word_spans,
+    resolve_clip_path,
+)
+from .engines import get_engine
+
+
+@dataclass(frozen=True)
+class StageResult:
+    name: str
+    output_path: Path
+    cached: bool
+    elapsed_s: float
+    metrics: dict[str, Any] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+
+def probe_duration_s(path: Path) -> float:
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
+        text=True,
+    ).strip()
+    return float(raw)
+
+
+def _atomic_move(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    shutil.move(str(src), str(tmp))
+    tmp.replace(dst)
+
+
+def extract_raw_program_wav(ctx: AudioContext, output_wav: Path) -> StageResult:
+    """Extract frame-accurate 48 kHz stereo raw program audio from logs/program.json (no whoosh)."""
+    t0 = time.monotonic()
+    segs = ctx.table.get("program") or []
+    if not segs:
+        raise ValueError("program.json has no program segments")
+
+    clip_order: list[str] = []
+    clip_to_idx: dict[str, int] = {}
+    for seg in segs:
+        clip = str(seg["clip"])
+        if clip not in clip_to_idx:
+            clip_to_idx[clip] = len(clip_order)
+            clip_order.append(clip)
+
+    inputs: list[str] = []
+    for clip in clip_order:
+        clip_path = resolve_clip_path(ctx.media_dir, clip)
+        if not clip_path.is_file():
+            raise FileNotFoundError(f"Program clip not found: {clip_path}")
+        inputs.extend(["-i", str(clip_path)])
+
+    counts = [0] * len(clip_order)
+    for seg in segs:
+        counts[clip_to_idx[str(seg["clip"])]] += 1
+
+    fc: list[str] = []
+    for idx, cnt in enumerate(counts):
+        if cnt > 1:
+            outs = "".join(f"[c{idx}a{k}]" for k in range(cnt))
+            fc.append(f"[{idx}:a]asplit={cnt}{outs}")
+
+    used = [0] * len(clip_order)
+    labels: list[str] = []
+    total_frames = 0
+    for i, seg in enumerate(segs):
+        cidx = clip_to_idx[str(seg["clip"])]
+        k = used[cidx]
+        used[cidx] += 1
+        in_lbl = f"[c{cidx}a{k}]" if counts[cidx] > 1 else f"[{cidx}:a]"
+        f0 = _snap_frames(seg["src_start_s"], ctx.fps)
+        f1 = _snap_frames(seg["src_end_s"], ctx.fps)
+        n_f = max(1, f1 - f0)
+        total_frames += n_f
+        s0 = f0 / ctx.fps
+        s1 = f1 / ctx.fps
+        dur = n_f / ctx.fps
+        lbl = f"[a{i}]"
+        fc.append(
+            f"{in_lbl}atrim=start={s0:.6f}:end={s1:.6f},asetpts=PTS-STARTPTS,"
+            f"aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,"
+            f"aresample=async=1:first_pts=0,apad=whole_dur={dur:.6f},atrim=0:{dur:.6f}{lbl}"
+        )
+        labels.append(lbl)
+
+    if len(labels) == 1:
+        fc.append(f"{labels[0]}anull[aout]")
+    else:
+        fc.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[aout]")
+
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-extract-") as tmp:
+        tmp_dir = Path(tmp)
+        fc_path = tmp_dir / "extract.fc"
+        fc_path.write_text(";\n".join(fc), encoding="utf-8")
+        tmp_out = tmp_dir / "raw.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-filter_complex_threads",
+                "2",
+                *inputs,
+                "-filter_complex_script",
+                str(fc_path),
+                "-map",
+                "[aout]",
+                "-ac",
+                "2",
+                "-ar",
+                str(ctx.sample_rate),
+                str(tmp_out),
+            ],
+            check=True,
+        )
+        _atomic_move(tmp_out, output_wav)
+
+    return StageResult(
+        name="extract_raw",
+        output_path=output_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={"segments": len(segs), "frames": total_frames, "duration_s": round(total_frames / ctx.fps, 3)},
+    )
+
+
+def run_denoise_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
+    t0 = time.monotonic()
+    engine_name = str(params.get("engine", "deepfilternet3"))
+    engine = get_engine(engine_name)
+    res = engine.enhance(in_wav, out_wav, params)
+    return StageResult(
+        name="denoise",
+        output_path=res.output_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics=res.metrics,
+    )
+
+
+def run_dynamics_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
+    """Gentle highpass + non-pumping downward compressor (never boosts silence)."""
+    t0 = time.monotonic()
+    filters: list[str] = []
+    hp = params.get("highpass_hz")
+    if hp is not None and float(hp) > 0:
+        filters.append(f"highpass=f={float(hp):g}")
+    comp = params.get("compressor")
+    if isinstance(comp, dict) and comp.get("enabled", True):
+        th = float(comp.get("threshold_db", -22.0))
+        ratio = float(comp.get("ratio", 2.5))
+        att = float(comp.get("attack_ms", 10.0))
+        rel = float(comp.get("release_ms", 150.0))
+        mk = float(comp.get("makeup_db", 2.0))
+        filters.append(f"acompressor=threshold={th:g}dB:ratio={ratio:g}:attack={att:g}:release={rel:g}:makeup={mk:g}")
+    af = ",".join(filters) if filters else "anull"
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-dyn-") as tmp:
+        tmp_out = Path(tmp) / "dyn.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(in_wav),
+                "-af",
+                af,
+                "-ac",
+                "2",
+                "-ar",
+                str(ctx.sample_rate),
+                str(tmp_out),
+            ],
+            check=True,
+        )
+        _atomic_move(tmp_out, out_wav)
+
+    return StageResult(
+        name="dynamics",
+        output_path=out_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={"filter": af},
+    )
+
+
+def _merge_spans(
+    spans: list[tuple[float, float]],
+    *,
+    gap: float,
+    pad_l: float,
+    pad_r: float,
+    max_t: float,
+) -> list[tuple[float, float]]:
+    if not spans:
+        return []
+    padded = sorted((max(0.0, s - pad_l), min(max_t, e + pad_r)) for s, e in spans if e > s)
+    if not padded:
+        return []
+    merged: list[list[float]] = [list(padded[0])]
+    for s, e in padded[1:]:
+        if s <= merged[-1][1] + gap:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [(a, b) for a, b in merged]
+
+
+def detect_sniffle_windows(
+    audio: np.ndarray,
+    sr: int,
+    speech_spans: list[tuple[float, float]],
+    params: dict[str, Any],
+) -> tuple[list[tuple[float, float]], dict[str, Any]]:
+    """Detect short high-frequency sniffle bursts strictly inside non-speech gaps."""
+    n = len(audio)
+    dur_s = n / sr
+    if n < int(0.2 * sr) or not speech_spans:
+        return [], {"skipped": "no_words_json" if not speech_spans else "too_short"}
+
+    gap_merge = float(params.get("word_gap_s", 0.08))
+    pad_l = float(params.get("word_pad_left_s", 0.045))
+    pad_r = float(params.get("word_pad_right_s", 0.070))
+    merged_speech = _merge_spans(speech_spans, gap=gap_merge, pad_l=pad_l, pad_r=pad_r, max_t=dur_s)
+
+    gaps: list[tuple[float, float]] = []
+    cur = 0.0
+    for s, e in merged_speech:
+        if s > cur + 0.05:
+            gaps.append((cur, s))
+        cur = max(cur, e)
+    if cur < dur_s - 0.05:
+        gaps.append((cur, dur_s))
+    if not gaps:
+        return [], {"gaps": 0, "windows": 0}
+
+    mono = audio.mean(axis=1) if audio.ndim == 2 else audio
+    hf_lo = float(params.get("hf_low_hz", 1500))
+    hf_hi = min(float(params.get("hf_high_hz", 7000)), sr * 0.45)
+    lf_lo = float(params.get("lf_low_hz", 120))
+    lf_hi = float(params.get("lf_high_hz", 800))
+
+    sos_hi = butter(4, [hf_lo, hf_hi], btype="bandpass", fs=sr, output="sos")
+    sos_lo = butter(4, [lf_lo, lf_hi], btype="bandpass", fs=sr, output="sos")
+    hi = sosfiltfilt(sos_hi, mono)
+    lo = sosfiltfilt(sos_lo, mono)
+
+    hop_s = 0.02
+    win_s = 0.05
+    hop = max(1, int(hop_s * sr))
+    win = max(1, int(win_s * sr))
+    n_frames = (n - win) // hop
+    if n_frames <= 0:
+        return [], {"gaps": len(gaps), "windows": 0}
+
+    idx = np.arange(n_frames)[:, None] * hop + np.arange(win)[None, :]
+    frames_hi = np.sqrt(np.mean(hi[idx] ** 2, axis=1) + 1e-12)
+    frames_lo = np.sqrt(np.mean(lo[idx] ** 2, axis=1) + 1e-12)
+
+    gap_mask = np.zeros(n_frames, dtype=bool)
+    for gs, ge in gaps:
+        gap_mask[int(gs / hop_s) : min(n_frames, int(ge / hop_s))] = True
+    if not gap_mask.any():
+        return [], {"gaps": len(gaps), "windows": 0}
+
+    global_bg_hi = float(np.percentile(frames_hi[gap_mask], 30))
+    local_bg = np.full(n_frames, global_bg_hi, dtype=np.float32)
+    half_w = int(10.0 / hop_s)  # +/- 10s local adaptive floor
+    step = int(1.0 / hop_s)
+    for center in range(0, n_frames, step):
+        a, b = max(0, center - half_w), min(n_frames, center + half_w)
+        m = gap_mask[a:b]
+        val = float(np.percentile(frames_hi[a:b][m], 30)) if int(m.sum()) >= 15 else global_bg_hi
+        local_bg[center : min(n_frames, center + step)] = val
+
+    bg_mult = float(params.get("local_bg_mult", 1.9))
+    min_hi_rms = float(params.get("min_hi_rms", 0.0018))
+    min_hf_ratio = float(params.get("min_hf_ratio", 0.60))
+    min_dur = float(params.get("min_dur_s", 0.10))
+    max_dur = float(params.get("max_dur_s", 0.75))
+
+    hf_ratio = frames_hi / (frames_lo + 1e-6)
+    is_sniff = gap_mask & (frames_hi > np.maximum(local_bg * bg_mult, min_hi_rms)) & (hf_ratio > min_hf_ratio)
+
+    raw_events: list[tuple[float, float]] = []
+    in_ev = False
+    ev_s = 0
+    for i, flag in enumerate(is_sniff):
+        if flag and not in_ev:
+            in_ev = True
+            ev_s = i
+        elif not flag and in_ev:
+            if any(is_sniff[i : min(n_frames, i + 5)]):
+                continue
+            in_ev = False
+            s_t = max(0.0, ev_s * hop_s - 0.03)
+            e_t = min(dur_s, i * hop_s + 0.05)
+            if min_dur <= (e_t - s_t) <= max_dur:
+                raw_events.append((s_t, e_t))
+    if in_ev:
+        s_t = max(0.0, ev_s * hop_s - 0.03)
+        if min_dur <= (dur_s - s_t) <= max_dur:
+            raw_events.append((s_t, dur_s))
+
+    # Strict clip to gap boundaries so speech words can NEVER be touched
+    clipped: list[tuple[float, float]] = []
+    for s, e in raw_events:
+        for gs, ge in gaps:
+            os_, oe_ = max(s, gs), min(e, ge)
+            if oe_ - os_ >= max(0.08, min_dur - 0.01):
+                clipped.append((os_, oe_))
+
+    return clipped, {
+        "speech_words": len(speech_spans),
+        "gaps": len(gaps),
+        "windows": len(clipped),
+        "global_bg_hi": round(global_bg_hi, 6),
+    }
+
+
+def apply_hf_band_attenuation(
+    audio: np.ndarray,
+    sr: int,
+    windows: list[tuple[float, float]],
+    *,
+    crossover_hz: float = 1300.0,
+    atten_db: float = -15.0,
+    fade_ms: float = 40.0,
+) -> np.ndarray:
+    """Zero-phase 2-band split: keep <crossover_hz untouched (0 dB), softly attenuate >=crossover_hz."""
+    if not windows:
+        return audio.copy()
+    n = len(audio)
+    sos_lp = butter(4, min(crossover_hz, sr * 0.45), btype="lowpass", fs=sr, output="sos")
+    if audio.ndim == 2:
+        low_band = np.stack([sosfiltfilt(sos_lp, audio[:, c]) for c in range(audio.shape[1])], axis=1)
+    else:
+        low_band = sosfiltfilt(sos_lp, audio)
+    high_band = audio - low_band
+
+    gain = np.ones(n, dtype=np.float32)
+    target = float(10.0 ** (atten_db / 20.0))
+    fade_n = max(1, int((fade_ms / 1000.0) * sr))
+    for s, e in windows:
+        i0, i1 = max(0, int(s * sr)), min(n, int(e * sr))
+        if i1 <= i0:
+            continue
+        f = min(fade_n, (i1 - i0) // 2)
+        if f > 0:
+            gain[i0 : i0 + f] = np.minimum(gain[i0 : i0 + f], np.linspace(1.0, target, f, dtype=np.float32))
+            gain[i0 + f : i1 - f] = np.minimum(gain[i0 + f : i1 - f], target)
+            gain[i1 - f : i1] = np.minimum(gain[i1 - f : i1], np.linspace(target, 1.0, f, dtype=np.float32))
+        else:
+            gain[i0:i1] = np.minimum(gain[i0:i1], target)
+
+    if audio.ndim == 2:
+        return low_band + high_band * gain[:, None]
+    return low_band + high_band * gain
+
+
+def run_de_event_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
+    """Guarded HF-only de-sniffle stage; safely skips if word timestamps are unavailable."""
+    t0 = time.monotonic()
+    sr, data = wavfile.read(in_wav)
+    if data.dtype == np.int16:
+        audio = data.astype(np.float32) / 32768.0
+    elif data.dtype == np.int32:
+        audio = data.astype(np.float32) / 2147483648.0
+    else:
+        audio = data.astype(np.float32)
+    if audio.ndim == 1:
+        audio = np.stack([audio, audio], axis=1)
+
+    dur_s = len(audio) / sr
+    speech_spans = load_word_spans(ctx.words_path)
+    warnings_list: list[str] = []
+
+    if not speech_spans:
+        warnings_list.append("words.json not found; de_event safely skipped to protect speech")
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(in_wav, out_wav)
+        return StageResult(
+            name="de_event",
+            output_path=out_wav,
+            cached=False,
+            elapsed_s=round(time.monotonic() - t0, 2),
+            metrics={"skipped": "no_words_json", "windows": 0, "affected_s": 0.0, "affected_ratio": 0.0},
+            warnings=tuple(warnings_list),
+        )
+
+    windows, det_metrics = detect_sniffle_windows(audio, sr, speech_spans, params)
+    affected_s = sum(e - s for s, e in windows)
+    affected_ratio = affected_s / dur_s if dur_s > 0 else 0.0
+    warn_ratio = float(params.get("warn_ratio", 0.20))
+    if affected_ratio > warn_ratio:
+        warnings_list.append(
+            f"de_event affected {affected_ratio * 100:.1f}% of duration (> {warn_ratio * 100:.0f}% threshold); check audio floor"
+        )
+
+    crossover_hz = float(params.get("crossover_hz", 1300.0))
+    atten_db = float(params.get("atten_db", -15.0))
+    fade_ms = float(params.get("fade_ms", 40.0))
+    processed = apply_hf_band_attenuation(
+        audio, sr, windows, crossover_hz=crossover_hz, atten_db=atten_db, fade_ms=fade_ms
+    )
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-deevent-") as tmp:
+        tmp_out = Path(tmp) / "deevent.wav"
+        wavfile.write(tmp_out, sr, np.clip(processed * 32767.0, -32768, 32767).astype(np.int16))
+        _atomic_move(tmp_out, out_wav)
+
+    return StageResult(
+        name="de_event",
+        output_path=out_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={
+            **det_metrics,
+            "affected_s": round(affected_s, 2),
+            "affected_ratio": round(affected_ratio, 4),
+            "crossover_hz": crossover_hz,
+            "atten_db": atten_db,
+        },
+        warnings=tuple(warnings_list),
+    )
+
+
+def run_sfx_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
+    """Mix transition whoosh SFX AFTER denoise so wind transitions stay crisp."""
+    t0 = time.monotonic()
+    seams = ctx.whoosh_seam_frames()
+    if not seams or not ctx.whoosh_path.is_file():
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(in_wav, out_wav)
+        return StageResult(
+            name="sfx",
+            output_path=out_wav,
+            cached=False,
+            elapsed_s=round(time.monotonic() - t0, 2),
+            metrics={"whoosh_count": 0},
+        )
+
+    peak_s = probe_duration_s(ctx.whoosh_path) * WHOOSH_PEAK_RATIO
+    delays = [max(0, round(((sf / ctx.fps) - peak_s) * 1000)) for sf in seams]
+    vol = float(params.get("whoosh_volume", 0.95))
+
+    if len(delays) == 1:
+        fc = (
+            f"[1:a]aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,"
+            f"adelay=delays={delays[0]}:all=1,volume={vol:.3f}[wd0];"
+            f"[0:a][wd0]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
+        )
+    else:
+        labels = "".join(f"[w{i}]" for i in range(len(delays)))
+        parts = [f"[1:a]aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,asplit={len(delays)}{labels}"]
+        mix_in = "[0:a]"
+        for i, delay in enumerate(delays):
+            parts.append(f"[w{i}]adelay=delays={delay}:all=1,volume={vol:.3f}[wd{i}]")
+            mix_in += f"[wd{i}]"
+        parts.append(f"{mix_in}amix=inputs={len(delays) + 1}:duration=first:dropout_transition=0:normalize=0[out]")
+        fc = ";".join(parts)
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-sfx-") as tmp:
+        tmp_out = Path(tmp) / "sfx.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(in_wav),
+                "-i",
+                str(ctx.whoosh_path),
+                "-filter_complex",
+                fc,
+                "-map",
+                "[out]",
+                "-ac",
+                "2",
+                "-ar",
+                str(ctx.sample_rate),
+                str(tmp_out),
+            ],
+            check=True,
+        )
+        _atomic_move(tmp_out, out_wav)
+
+    return StageResult(
+        name="sfx",
+        output_path=out_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={"whoosh_count": len(delays), "delays_ms": delays, "volume": vol},
+    )
+
+
+def run_bgm_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
+    """Mix subtle mid-scooped AI BGM bed (ready for future AI BGM library; disabled by default)."""
+    t0 = time.monotonic()
+    bgm_raw = params.get("path")
+    if not bgm_raw:
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(in_wav, out_wav)
+        return StageResult(
+            name="bgm",
+            output_path=out_wav,
+            cached=False,
+            elapsed_s=round(time.monotonic() - t0, 2),
+            metrics={"skipped": "no_bgm_path"},
+        )
+    bgm_path = Path(str(bgm_raw)).expanduser().resolve()
+    if not bgm_path.is_file():
+        raise FileNotFoundError(f"BGM file not found: {bgm_path}")
+
+    dur_s = probe_duration_s(in_wav)
+    target_lufs = float(params.get("target_lufs", -33.0))
+    hp = float(params.get("highpass_hz", 80))
+    lp = float(params.get("lowpass_hz", 9000))
+    scoop_hz = float(params.get("voice_scoop_hz", 1600))
+    scoop_db = float(params.get("voice_scoop_db", -4.0))
+    fade_in = float(params.get("fade_in_s", 1.2))
+    fade_out = float(params.get("fade_out_s", 1.5))
+    fade_out_st = max(0.0, dur_s - fade_out)
+
+    bgm_filter = (
+        f"[1:a]atrim=0:{dur_s:.3f},asetpts=PTS-STARTPTS,"
+        f"highpass=f={hp:g},lowpass=f={lp:g},"
+        f"equalizer=f={scoop_hz:g}:t=q:w=0.8:g={scoop_db:g},"
+        f"loudnorm=I={target_lufs:g}:TP=-6:LRA=7,"
+        f"afade=t=in:st=0:d={fade_in:g},afade=t=out:st={fade_out_st:.3f}:d={fade_out:g}[bgm];"
+        f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+        f"alimiter=limit=-1.2dB:attack=5:release=50[out]"
+    )
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-bgm-") as tmp:
+        tmp_out = Path(tmp) / "bgm.wav"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-nostdin",
+                "-i",
+                str(in_wav),
+                "-stream_loop",
+                "-1",
+                "-i",
+                str(bgm_path),
+                "-filter_complex",
+                bgm_filter,
+                "-map",
+                "[out]",
+                "-ac",
+                "2",
+                "-ar",
+                str(ctx.sample_rate),
+                str(tmp_out),
+            ],
+            check=True,
+        )
+        _atomic_move(tmp_out, out_wav)
+
+    return StageResult(
+        name="bgm",
+        output_path=out_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={"path": str(bgm_path), "target_lufs": target_lufs, "voice_scoop_db": scoop_db},
+    )
+
+
+def _parse_loudnorm_json(stderr: str) -> dict[str, str]:
+    matches = list(re.finditer(r"\{[^{}]*\"input_i\"[^{}]*\}", stderr, re.S))
+    if not matches:
+        raise RuntimeError("loudnorm pass 1 did not emit JSON summary")
+    data = json.loads(matches[-1].group(0))
+    return {k: str(v) for k, v in data.items()}
+
+
+def _parse_loudnorm_summary(stderr: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, pat in (
+        ("output_i", r"Output Integrated:\s*([-\d.]+)"),
+        ("output_tp", r"Output True Peak:\s*([-\d.]+)"),
+        ("output_lra", r"Output LRA:\s*([-\d.]+)"),
+    ):
+        m = re.search(pat, stderr)
+        if m:
+            out[key] = m.group(1)
+    return out
+
+
+def run_loudnorm_stage(in_wav: Path, out_m4a: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
+    """Two-pass linear loudnorm -> 48 kHz stereo AAC m4a."""
+    t0 = time.monotonic()
+    target_i = float(params.get("integrated_lufs", -16.0))
+    target_tp = float(params.get("true_peak_db", -1.5))
+    target_lra = float(params.get("lra", 7.0))
+
+    p1 = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-nostdin",
+            "-i",
+            str(in_wav),
+            "-af",
+            f"loudnorm=I={target_i:g}:TP={target_tp:g}:LRA={target_lra:g}:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    measured = _parse_loudnorm_json(p1.stderr)
+
+    ln2 = (
+        f"loudnorm=I={target_i:g}:TP={target_tp:g}:LRA={target_lra:g}"
+        f":measured_I={measured['input_i']}:measured_TP={measured['input_tp']}"
+        f":measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}"
+        f":offset={measured['target_offset']}:linear=true:print_format=summary,"
+        f"aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo"
+    )
+    out_m4a.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-ln-") as tmp:
+        tmp_out = Path(tmp) / "program-audio.m4a"
+        p2 = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-nostdin",
+                "-i",
+                str(in_wav),
+                "-af",
+                ln2,
+                "-c:a",
+                "aac",
+                "-b:a",
+                ctx.abitrate,
+                "-ar",
+                str(ctx.sample_rate),
+                "-f",
+                "mp4",
+                str(tmp_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        _atomic_move(tmp_out, out_m4a)
+
+    summary = _parse_loudnorm_summary(p2.stderr)
+    return StageResult(
+        name="loudnorm",
+        output_path=out_m4a,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={"measured": measured, **summary},
+    )
+
+
+STAGE_RUNNERS = {
+    "denoise": run_denoise_stage,
+    "dynamics": run_dynamics_stage,
+    "de_event": run_de_event_stage,
+    "sfx": run_sfx_stage,
+    "bgm": run_bgm_stage,
+    "loudnorm": run_loudnorm_stage,
+}

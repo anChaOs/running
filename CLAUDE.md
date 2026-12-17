@@ -42,6 +42,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | `tools/ingest/` | 手机导出收进素材目录并锁原片↔FIT / 句间刀入表 |
 | `tools/hud/` | HUD 时间探测、规格记录与透明层批量渲染 |
 | `tools/cover/` | 真人抠图 + 三比例封面排版 |
+| `tools/audio/` | 声明式分层音频降噪管线（DeepFilterNet3 温和压大车 + 词级保护柔化吸鼻 + 音效/BGM/响度，分阶段缓存） |
 | `tools/assemble/` | 审片播放清单（EDL）与唯一最终导出（`final_export.py`） |
 | `tools/subs/` | 字幕初稿、强制对齐、质检门；txt 收成外挂 SRT 与烧字 ASS（都不进 git） |
 | `tools/publish/` | 上传打包、Cloud Run YouTube 上传（GCS 默认 / Drive 可切）、Drive 复盘同步 |

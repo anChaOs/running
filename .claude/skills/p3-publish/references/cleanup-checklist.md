@@ -29,6 +29,7 @@
 | `close-stats` 等渲染中间件 | 叠了数据的 close 中间件、其它可再生成的渲染产物 |
 | 剪过的 `open` / `close` | **仅当**已有对应 `open-raw` / `close-raw` 时删；没有 `-raw` 则上面 KEEP 已要求保留 |
 | `hud-renders/` | HUD preview / 透明层；可再跑 `p3-hud` |
+| `audio-renders/` | 音频降噪分段缓存与 `program-audio.m4a`；可再跑 `tools/audio/pipeline.py` |
 | `asr/` | 转写中间产物 |
 | `qc/` | 抽帧核对图 |
 | `cover-candidates/` / `cover-work/` | 封面候选帧与抠图工作目录 |

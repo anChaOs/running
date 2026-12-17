@@ -28,9 +28,9 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
    ```bash
    python tools/log_timeline.py --media-dir ~/Movies/running-content/YYYY-MM-DD-slug start|end|fail <step>
    ```
-   步名：`scaffold` `ingest` `shoes` `cover` `hud-render` `review-preview` `draft-subs` `force-align` `final-export` `pack-upload` `drive-stage` `youtube-upload` `bilibili-upload` `published`（`p3-qc` 不单记）。
+   步名：`scaffold` `ingest` `shoes` `cover` `hud-render` `audio-prep` `review-preview` `draft-subs` `force-align` `final-export` `pack-upload` `drive-stage` `youtube-upload` `bilibili-upload` `published`（`p3-qc` 不单记）。
 3. **唯三人工等待点**（其它步骤不要停下来等确认；封面确认、打开审片预览、必听硬失败都不是等待点）：
-   - `subs: waiting-review`：字幕初稿写完立刻停，等人改错字和换行（期间立刻并行跑 HUD 透明层和响度测量）；用户确认且 `subs: confirmed` 之前禁止 `final_export.py --confirmed`。
+   - `subs: waiting-review`：字幕初稿写完立刻停门交人改错字和换行（期间在后台零等待并行跑 HUD 透明层 ∥ `tools/audio/pipeline.py prep` 降噪，不必等后台跑完再交稿）；用户确认且 `subs: confirmed` 之前禁止 `final_export.py --confirmed`。
    - `final-qc: done`：抽帧通过后停，等用户说「可以发了」再打包或发布。
    - `published: done` 后 `cleanup: pending`：先列 KEEP/DELETE 体积表，用户确认后才能移入废纸篓（禁止 `rm`）并标 `cleanup: done`。
 4. **不经同意不开播放器或编辑器（硬规则）**：未经用户明确说「打开」或同意当次询问，禁止启动 IINA / mpv / TextEdit / 预览器（未经同意播放会吓到人）。先问要不要打开 `subtitles.txt` 和审片预览，他只点一样就只开那样。同意后命令：
@@ -52,10 +52,11 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
   p3-hud      → --record-only（鞋/天气/规格入表，不渲未剪预览） ∥ p3-cover（三比例封面）
   冷开场 / 贴图 / 插入入表（layout: done）
   p3-assemble → 按 program.json 写 review-preview.edl（不编预览 mp4）
-  p3-subs     → 转写；冻结时间表；waiting-review 停
-  [并行] 用户校对字幕 ∥ render_running_hud.py --prep-alpha -j 6 ∥ final_export.py --measure-only
+  p3-subs     → 转写；冻结时间表；waiting-review 立刻交稿停门
+  [零等待并行] 用户校对字幕 ∥ 后台 render_running_hud.py --prep-alpha -j 5 ∥ audio/pipeline.py prep（DF3 降噪）
+  用户改完 → force_align（出 words.json）→ audio/pipeline.py finalize（复用降噪 + 词级护栏柔化吸鼻 + 响度）
   用户确认字幕（subs: confirmed）
-  final_export.py --confirmed → 唯一最终编码，产出 YYYY-MM-DD-run-final.mp4
+  final_export.py --confirmed → 自动复用 audio-renders/program-audio.m4a，唯一最终画面编码 + 无损合轨
   p3-qc       → 抽帧核对（final-qc: done）→ 等用户说「可以发了」
   pack_upload.py → upload/ → （可选）p3-bilibili ∥ p3-youtube
   双链齐 → p3-publish（写链接 / published / squash 合 episode PR）
@@ -94,8 +95,8 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 | 只做 HUD | `run-*` + FIT + `-sk` + `source_sync` | `p3-shoes` → `p3-hud` |
 | 只做预览 | `logs/program.json`（`layout: done`） | `p3-assemble` |
 | 只做字幕 | `review-preview.edl` 且刀点定稿 | `p3-subs` |
-| 冻结后准备 | 时间表冻结且 `preview: done` | `render_running_hud.py --prep-alpha -j 6` ∥ `final_export.py --measure-only` |
-| 最终导出 | `subs: confirmed` 且时间表冻结 | `final_export.py --confirmed` |
+| 冻结后准备 | 时间表冻结且 `preview: done` | `render_running_hud.py --prep-alpha -j 5` ∥ `tools/audio/pipeline.py prep`（对齐后 `finalize`） |
+| 最终导出 | `subs: confirmed` 且时间表冻结 | `final_export.py --confirmed`（自动复用 `audio-renders/program-audio.m4a`） |
 | 再核对 | 审片清单或最终片 | `p3-qc` |
 | 投 B 站 / YouTube | `pack-upload: done` | `p3-bilibili` / `p3-youtube` |
 | 发布收尾 / 清临时 | 「可以发了」打包；双链齐再 `published` | `p3-publish` |
