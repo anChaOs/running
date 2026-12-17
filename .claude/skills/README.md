@@ -38,13 +38,12 @@
 
 ```text
 p3-library / p3-topic / p3-scaffold
-  → p3-ingest（锁原片↔FIT，句间刀入表）→ p3-shoes → p3-hud 记录 ∥ p3-cover
+  → p3-ingest（锁原片↔FIT，句间刀入表）→ p3-shoes → p3-hud 记录 ∥ p3-cover（【人工①】封面定稿）
   → 冷开场 / 贴图 / 插入入表 → p3-assemble（写 review-preview.edl）
-  → p3-subs（转写，冻结时间表，waiting-review 停）
-  → 并行：用户校对字幕 ∥ --prep-alpha（8 核 -j 6）∥ --measure-only
-  → 用户确认字幕（subs: confirmed）→ final_export.py --confirmed → p3-qc（final-qc done 后等「可以发了」）
-  → pack_upload.py → （可选）p3-bilibili ∥ p3-youtube
-  → p3-publish（双链齐 → published → 合 episode PR）→ p3-publish-report（HTML + 同步 Google Drive）→ 清临时确认
+  → p3-subs（转写，冻结时间表，waiting-review 立刻交稿停门）
+  → 并行：【人工②】用户改字幕 ∥ 后台 HUD 透明层 ∥ 音频降噪 prep
+  → 改完自动推进：force_align → audio finalize → check_subs → SRT & plan.md → final_export.py --confirmed → p3-qc
+  → p3-publish（打包 → 自动开 plan.md 供发抖音 ∥ 云端发 B 站 & YouTube → 双链齐自动 published / 合 episode PR / 报告同步 Drive / 临时移废纸篓）
   → p3-archive（满 7 天）
 ```
 

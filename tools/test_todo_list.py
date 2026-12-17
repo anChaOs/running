@@ -56,7 +56,7 @@ class TodoFormatTest(unittest.TestCase):
         text = todo.todo_path(self.media).read_text(encoding="utf-8")
         self.assertIn("- [ ] ingest: 2026-11-18 07:37:36 pending — 原片对齐 FIT", text)
         self.assertIn("- [ ] cleanup: 2026-11-18 07:37:36 pending —", text)
-        self.assertIn("可以发了", text)
+        self.assertIn("封面定稿", text)
         self.assertIn("YYYY-MM-DD-review-preview.edl", text)
         self.assertIn("waiting-review", text)
         todo.mark(self.media, "ingest", "done", now=at("08:00:00"))

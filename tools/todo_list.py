@@ -33,16 +33,16 @@ STEPS: tuple[tuple[str, str], ...] = (
     ("layout", "冷开场、贴图、插入已入表"),
     ("preview", "低成本预览"),
     ("hud-render", "留下的区间已直接渲成 HUD 透明层"),
-    ("loudness-measure", "成片混音已测响度"),
+    ("loudness-measure", "音频管线收尾与响度校准"),
     ("subs", "字幕；waiting-review 等用户改错字和换行"),
     ("final-export", "确认导出"),
-    ("final-qc", "最终片 QC；done 后等用户说可以发了"),
+    ("final-qc", "最终片抽帧 QC"),
     ("pack-upload", "打包进 upload/"),
     ("bilibili", "B 站字数预检与投稿"),
     ("drive", "云端暂存（GCS / Drive）"),
     ("youtube", "YouTube 公开上传"),
     ("published", "双链已写，status=published"),
-    ("cleanup", "发布后清临时；等人确认再进废纸篓，禁止 rm"),
+    ("cleanup", "发布后清临时进废纸篓，禁止 rm"),
 )
 
 # 标成完成之前，这些步骤必须已经是 done（subs 见下面的特例）。
@@ -85,12 +85,9 @@ _HEADER = """\
 行内时间是该步进入当前状态的 Asia/Shanghai 时刻（YYYY-MM-DD HH:MM:SS），写在状态词前面。这不是墙钟。墙钟的 START/END/FAIL 和 elapsed 仍在 logs/timeline.txt。没有时间的旧行留空，不要回补。
 校对字幕时可以先做 HUD 透明层和响度测量；确认导出仍要字幕已确认。
 
-等人的只有这三处：
-- subs 为 waiting-review：等用户改错字和换行。用户说改好了、字幕 confirmed 之前，不要跑 final_export.py --confirmed。
-- final-qc 已是 done：等用户审片并说「可以发了」，再打包或发布。
-- published 之后 cleanup 仍是 pending：等用户确认清临时，再移进废纸篓。禁止 rm。YYYY-MM-DD-review-preview.edl 留下；旁边的预览 .srt 仍可删，除非用户另说。
-
-封面确认、打开审片预览、必听硬失败，都不是这份清单的等待点。
+人工节点只有两处（其余无阻塞自动推进到底）：
+- 封面定稿（与主链并行，不阻塞后续）。
+- subs 为 waiting-review：等用户改错字和换行（期间后台并行跑 HUD 透明层与音频降噪）；改完无硬失败即自动对齐、收尾、导出、QC、开 plan.md 供发抖音并发云端双平台、合并 episode PR、同步复盘并清临时进废纸篓（禁止 rm，保留 YYYY-MM-DD-review-preview.edl）。
 """
 
 
