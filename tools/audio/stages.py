@@ -605,6 +605,10 @@ def run_bgm_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[s
         raise FileNotFoundError(f"BGM file not found: {bgm_path}")
 
     dur_s = probe_duration_s(in_wav)
+    start_s = params.get("start_s")
+    if start_s is not None:
+        return _run_segment_bgm_stage(in_wav, out_wav, ctx, params, bgm_path, float(start_s), dur_s, t0)
+
     target_lufs = float(params.get("target_lufs", -33.0))
     hp = float(params.get("highpass_hz", 80))
     lp = float(params.get("lowpass_hz", 9000))
@@ -661,6 +665,190 @@ def run_bgm_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[s
         cached=False,
         elapsed_s=round(time.monotonic() - t0, 2),
         metrics={"path": str(bgm_path), "target_lufs": target_lufs, "voice_scoop_db": scoop_db},
+    )
+
+
+def _merge_speech_windows(
+    words: list[Any],
+    win_start: float,
+    win_end: float,
+    *,
+    pad_l: float = 0.22,
+    pad_r: float = 0.30,
+    merge_gap: float = 0.90,
+) -> list[tuple[float, float]]:
+    spans: list[tuple[float, float]] = []
+    for w in words:
+        if isinstance(w, dict):
+            s = float(w.get("start", 0.0))
+            e = float(w.get("end", 0.0))
+        else:
+            s, e = float(w[0]), float(w[1])
+        if e <= win_start or s >= win_end or e <= s:
+            continue
+        spans.append((max(win_start, s - pad_l), min(win_end, e + pad_r)))
+    if not spans:
+        return []
+    spans.sort()
+    merged = [spans[0]]
+    for s, e in spans[1:]:
+        ps, pe = merged[-1]
+        if s - pe <= merge_gap:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _run_segment_bgm_stage(
+    in_wav: Path,
+    out_wav: Path,
+    ctx: AudioContext,
+    params: dict[str, Any],
+    bgm_path: Path,
+    start_s: float,
+    dur_s: float,
+    t0: float,
+) -> StageResult:
+    """Place a pre-cut BGM once at start_s with pure constant gain (preserving natural tail, zero fade-out)
+    and smooth voice-aware ducking during any spoken lines inside the BGM window."""
+    import numpy as np
+
+    target_lufs = float(params.get("target_lufs", -18.5))
+    duck_db = float(params.get("duck_db", -8.0))
+    ambient_atten_db = float(params.get("ambient_atten_db", -5.0))
+    ramp_s = 0.22
+
+    # Measure integrated loudness of the BGM (pure constant gain keeps tail decay pristine!)
+    meas = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-i", str(bgm_path),
+            "-af", "loudnorm=I=-16:TP=-1.5:LRA=7:print_format=json",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    info = _parse_loudnorm_json(meas.stderr)
+    in_lufs = float(info["input_i"])
+    gain_db = target_lufs - in_lufs
+    gain_lin = 10.0 ** (gain_db / 20.0)
+
+    # Decode both base & BGM to raw float32 stereo PCM at ctx.sample_rate (no external soundfile dep!)
+    sr = int(ctx.sample_rate)
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="audio-segbgm-") as tmp:
+        base_f32 = Path(tmp) / "base.f32"
+        bgm_f32 = Path(tmp) / "bgm.f32"
+        out_f32 = Path(tmp) / "out.f32"
+        for src, dst in ((in_wav, base_f32), (bgm_path, bgm_f32)):
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+                    "-i", str(src), "-ac", "2", "-ar", str(sr),
+                    "-f", "f32le", "-c:a", "pcm_f32le", str(dst),
+                ],
+                check=True,
+            )
+        base = np.fromfile(str(base_f32), dtype=np.float32).reshape(-1, 2)
+        bgm = np.fromfile(str(bgm_f32), dtype=np.float32).reshape(-1, 2)
+
+        n_base = base.shape[0]
+        i0 = max(0, int(round(start_s * sr)))
+        n_bgm = min(bgm.shape[0], max(0, n_base - i0))
+        bgm_dur_s = n_bgm / sr
+
+        # Build smooth voice-ducking envelope on [start_s, start_s + bgm_dur_s]
+        raw_words = getattr(ctx, "words", None)
+        if raw_words is None:
+            from audio.context import load_word_spans
+            raw_words = load_word_spans(getattr(ctx, "words_path", None))
+        speech_wins = _merge_speech_windows(raw_words or [], start_s, start_s + bgm_dur_s)
+        bgm_env = np.ones(n_bgm, dtype=np.float32) * np.float32(gain_lin)
+        # Mildly tuck raw ambient road/footstep noise during non-speaking music moments
+        amb_lin = 10.0 ** (ambient_atten_db / 20.0)
+        base_env = np.ones(n_bgm, dtype=np.float32) * np.float32(amb_lin)
+
+        # Keep natural base volume on the last 4s (soft reverb tail) & before first 0.25s
+        tail_keep_s = 4.5
+        if bgm_dur_s > tail_keep_s:
+            tk0 = int(round((bgm_dur_s - tail_keep_s) * sr))
+            tk_r = min(int(round(1.5 * sr)), n_bgm - tk0)
+            if tk_r > 0:
+                ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, tk_r, dtype=np.float32))
+                base_env[tk0 : tk0 + tk_r] = amb_lin + (1.0 - amb_lin) * ramp
+                base_env[tk0 + tk_r :] = 1.0
+
+        duck_lin = 10.0 ** (duck_db / 20.0)
+        ramp_n = max(1, int(round(ramp_s * sr)))
+        for ws, we in speech_wins:
+            a = max(0, int(round((ws - start_s) * sr)))
+            b = min(n_bgm, int(round((we - start_s) * sr)))
+            if b <= a:
+                continue
+            # Smoothly duck BGM and restore full voice volume on [a, b]
+            bgm_env[a:b] = np.float32(gain_lin * duck_lin)
+            base_env[a:b] = 1.0
+            # Left ramp
+            rl = min(ramp_n, a)
+            if rl > 0:
+                c = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, rl, dtype=np.float32))
+                bgm_env[a - rl : a] = np.minimum(
+                    bgm_env[a - rl : a],
+                    np.float32(gain_lin) * (1.0 - (1.0 - duck_lin) * c),
+                )
+                base_env[a - rl : a] = np.maximum(
+                    base_env[a - rl : a],
+                    amb_lin + (1.0 - amb_lin) * c,
+                )
+            # Right ramp
+            rr = min(ramp_n, n_bgm - b)
+            if rr > 0:
+                c = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, rr, dtype=np.float32))
+                bgm_env[b : b + rr] = np.minimum(
+                    bgm_env[b : b + rr],
+                    np.float32(gain_lin) * (duck_lin + (1.0 - duck_lin) * c),
+                )
+                base_env[b : b + rr] = np.maximum(
+                    base_env[b : b + rr],
+                    1.0 - (1.0 - amb_lin) * c,
+                )
+
+        mixed = base.copy()
+        if n_bgm > 0:
+            seg = mixed[i0 : i0 + n_bgm] * base_env[:, None] + bgm[:n_bgm] * bgm_env[:, None]
+            # Soft peak limiter at -1.2 dBFS (0.87)
+            peak = float(np.max(np.abs(seg))) if seg.size else 0.0
+            if peak > 0.87:
+                seg = np.tanh(seg / 0.87) * 0.87
+            mixed[i0 : i0 + n_bgm] = seg
+
+        tmp_out = Path(tmp) / "bgm.wav"
+        mixed.astype(np.float32, copy=False).tofile(str(out_f32))
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+                "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(out_f32),
+                "-c:a", "pcm_s24le", str(tmp_out),
+            ],
+            check=True,
+        )
+        _atomic_move(tmp_out, out_wav)
+
+    return StageResult(
+        name="bgm",
+        output_path=out_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={
+            "path": str(bgm_path),
+            "mode": "segment",
+            "start_s": round(start_s, 3),
+            "bgm_dur_s": round(bgm_dur_s, 3),
+            "in_lufs": round(in_lufs, 2),
+            "target_lufs": target_lufs,
+            "gain_db": round(gain_db, 2),
+            "duck_windows": len(speech_wins),
+        },
     )
 
 

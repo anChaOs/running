@@ -216,6 +216,8 @@ def load_audio_spec(
     atten_lim_db: float | None = None,
     bgm_path: str | Path | None = None,
     bgm_lufs: float | None = None,
+    bgm_start_s: float | None = None,
+    bgm_duck_db: float | None = None,
 ) -> AudioPipelineSpec:
     root = _read_root(spec_path)
     section = _audio_section(root)
@@ -250,6 +252,10 @@ def load_audio_spec(
                 s["path"] = str(Path(bgm_path).expanduser().resolve())
             if bgm_lufs is not None:
                 s["target_lufs"] = float(bgm_lufs)
+            if bgm_start_s is not None:
+                s["start_s"] = float(bgm_start_s)
+            if bgm_duck_db is not None:
+                s["duck_db"] = float(bgm_duck_db)
         stages.append(StageSpec(name=name, enabled=enabled, params=s))
 
     return AudioPipelineSpec(
