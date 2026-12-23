@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-23-pyramid-meizhou10k/
 
 - B 站：https://www.bilibili.com/video/BV1DPUmzREqp
 - YouTube：https://youtu.be/SUhJvc08oFA
-- 抖音：（待补短链）
+- 抖音：https://v.douyin.com/vSTTnABOyd8/
