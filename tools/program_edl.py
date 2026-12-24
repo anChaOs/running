@@ -11,7 +11,7 @@ schema version 1
 - program[]: 成片片段。program_start_s 是这段第一帧在成片上的时间。
   hud 为真时，成片时间 t 的数据取样在 src_start_s + (t - program_start_s)，
   再加上 source_sync.offset_s 才是 FIT 时间。绝不拿 program 时间去查 FIT。
-- overlays[]: 贴图。asset、program_start_s、program_end_s，可带 x/y/width/opacity/fade。
+- overlays[]: 贴图。asset、program_start_s、program_end_s，可带 x/y/width/opacity/fade_in/fade_out/hold_last。
   手写的图必须带上量取时的成片时长；对不上，或之后时间表变了，就拒绝导出。
 - transitions[]: 只在导出时做。
   wind（默认唯一转场）：换原片或冷开场进正片的接缝（lead→open、open→run、run→run、run→close）。
@@ -395,9 +395,29 @@ def add_overlay(table: dict, overlay: dict, *, expect_duration_s: float | None =
         "program_end_s": end,
         "authored_signature": layout_signature(table),
     }
-    for key in ("x", "y", "width", "opacity", "fade_in", "fade_out", "role"):
+    fade_in = overlay.get("fade_in")
+    fade_out = overlay.get("fade_out")
+    fi_val = _finite(fade_in, "overlay fade_in") if fade_in is not None else 0.0
+    fo_val = _finite(fade_out, "overlay fade_out") if fade_out is not None else 0.0
+    if fi_val < 0 or fo_val < 0:
+        raise ValueError("overlay fade_in and fade_out must be non-negative")
+    if fi_val + fo_val > (end - start) + 1e-6:
+        raise ValueError(
+            f"overlay fade_in ({fi_val:.3f}s) + fade_out ({fo_val:.3f}s) "
+            f"exceeds overlay duration ({end - start:.3f}s)"
+        )
+    hold_last = overlay.get("hold_last")
+    if hold_last is not None and not isinstance(hold_last, bool):
+        raise ValueError("overlay hold_last must be a boolean")
+    for key in ("x", "y", "width", "opacity", "role"):
         if overlay.get(key) is not None:
             row[key] = overlay[key]
+    if fade_in is not None:
+        row["fade_in"] = fi_val
+    if fade_out is not None:
+        row["fade_out"] = fo_val
+    if hold_last:
+        row["hold_last"] = True
     overlays = [ov for ov in table.get("overlays", []) if ov.get("asset") != row["asset"]]
     overlays.append(row)
     table["overlays"] = overlays
@@ -926,6 +946,18 @@ def validate(table: dict, *, require_frozen: bool = False, check_subs_stale: boo
             problems.append(f"overlay {ov.get('asset')} ends before it starts")
         elif program and end > total + 1e-3:
             problems.append(f"overlay {ov.get('asset')} extends past the program")
+        try:
+            fi_val = _finite(ov["fade_in"], "overlay fade_in") if ov.get("fade_in") is not None else 0.0
+            fo_val = _finite(ov["fade_out"], "overlay fade_out") if ov.get("fade_out") is not None else 0.0
+        except ValueError as exc:
+            problems.append(str(exc))
+        else:
+            if fi_val < 0 or fo_val < 0:
+                problems.append(f"overlay {ov.get('asset')} has negative fade_in/fade_out")
+            elif end > start and fi_val + fo_val > (end - start) + 1e-6:
+                problems.append(f"overlay {ov.get('asset')} fade_in + fade_out exceeds duration")
+        if "hold_last" in ov and not isinstance(ov["hold_last"], bool):
+            problems.append(f"overlay {ov.get('asset')} hold_last must be a boolean")
     try:
         frame_timeline(table)
     except ValueError as exc:
@@ -1352,6 +1384,13 @@ def main(argv: list[str] | None = None) -> int:
     ov_p.add_argument("--y")
     ov_p.add_argument("--width", type=int)
     ov_p.add_argument("--opacity", type=float)
+    ov_p.add_argument("--fade-in", type=float, help="Alpha fade-in seconds at overlay start")
+    ov_p.add_argument("--fade-out", type=float, help="Alpha fade-out seconds at overlay end")
+    ov_p.add_argument(
+        "--hold-last",
+        action="store_true",
+        help="Hold/clone the final frame of a short video overlay across start..end (including 120s segment cuts)",
+    )
     ov_p.add_argument("--role", choices=("stats", "graphic"))
     ov_p.add_argument(
         "--expect-duration",
@@ -1513,7 +1552,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             save(media, add_overlay(table, {
                 "asset": ov_asset, "program_start_s": args.start, "program_end_s": args.end,
-                "x": args.x, "y": args.y, "width": args.width, "opacity": args.opacity, "role": args.role,
+                "x": args.x, "y": args.y, "width": args.width, "opacity": args.opacity,
+                "fade_in": args.fade_in, "fade_out": args.fade_out,
+                "hold_last": True if args.hold_last else None,
+                "role": args.role,
             }, expect_duration_s=args.expect_duration))
         elif args.cmd == "freeze":
             table = load_media(media)

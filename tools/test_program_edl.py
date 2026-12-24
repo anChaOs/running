@@ -1315,6 +1315,166 @@ class SameTableTest(unittest.TestCase):
             subprocess.run(audio_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.assertGreater(final_export.probe_duration(audio), 2.5)
 
+    def test_overlay_cli_fade_and_hold_last_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td)
+            table = _ready()
+            edl.save(media, table)
+            (media / "overlays").mkdir()
+            (media / "overlays" / "card.mov").write_bytes(b"fake")
+            dur = edl.program_duration(table)
+            rc = edl.main([
+                "--media-dir", str(media),
+                "overlay",
+                "--asset", "overlays/card.mov",
+                "--start", "2.0",
+                "--end", "12.0",
+                "--fade-in", "0.4",
+                "--fade-out", "0.5",
+                "--hold-last",
+                "--role", "graphic",
+                "--expect-duration", f"{dur:.3f}",
+            ])
+            self.assertEqual(rc, 0)
+            loaded = edl.load_media(media)
+            ov = loaded["overlays"][0]
+            self.assertAlmostEqual(ov["fade_in"], 0.4)
+            self.assertAlmostEqual(ov["fade_out"], 0.5)
+            self.assertTrue(ov["hold_last"])
+            self.assertEqual(edl.validate(loaded, require_frozen=False), [])
+
+            with self.assertRaises(ValueError):
+                edl.add_overlay(loaded, {
+                    "asset": "overlays/card.mov", "program_start_s": 2.0, "program_end_s": 3.0,
+                    "fade_in": -0.1, "role": "graphic",
+                }, expect_duration_s=dur)
+            with self.assertRaises(ValueError):
+                edl.add_overlay(loaded, {
+                    "asset": "overlays/card.mov", "program_start_s": 2.0, "program_end_s": 2.5,
+                    "fade_in": 0.3, "fade_out": 0.3, "role": "graphic",
+                }, expect_duration_s=dur)
+            with self.assertRaises(ValueError):
+                edl.add_overlay(loaded, {
+                    "asset": "overlays/card.mov", "program_start_s": 2.0, "program_end_s": 4.0,
+                    "hold_last": "yes", "role": "graphic",
+                }, expect_duration_s=dur)
+
+            import copy
+
+            bad = copy.deepcopy(loaded)
+            bad["overlays"][0]["fade_in"] = 9.8
+            bad["overlays"][0]["fade_out"] = 0.5
+            self.assertTrue(any("fade_in + fade_out" in p for p in edl.validate(bad, require_frozen=False)))
+
+    def test_cross_segment_overlay_fade_and_hold_last_real_ffmpeg(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "assemble"))
+        import final_export
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "raw").mkdir()
+            (root / "overlays").mkdir()
+            work = root / "work"
+            work.mkdir()
+            base_mp4 = root / "raw" / "2026-01-02-open.mp4"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=160x90:r=30:d=6.0",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=6.0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+                str(base_mp4),
+            ], check=True)
+            # 1) Static RGBA PNG covering left half (x<80) in bright red, right half transparent.
+            card_png = root / "overlays" / "card.png"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i",
+                "color=c=black@0.0:s=160x90:d=0.04,format=rgba,"
+                "geq=r='250':g='10':b='10':a='if(lt(X,80),255,0)'",
+                "-frames:v", "1", str(card_png),
+            ], check=True)
+            # 2) Short 1.0s 24fps qtrle RGBA .mov covering right half (x>=80); last frame R=240, G=200, B=40.
+            intro_mov = root / "overlays" / "intro.mov"
+            subprocess.run([
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i",
+                "color=c=black@0.0:s=160x90:r=24:d=1.0,format=rgba,"
+                "geq=r='if(eq(N,23),240,N*4)':g='if(eq(N,23),200,40)':b='40':a='if(gte(X,80),255,0)'",
+                "-c:v", "qtrle", "-pix_fmt", "argb", str(intro_mov),
+            ], check=True)
+
+            table = edl.empty_program("2026-01-02-ov-demo")
+            edl.upsert_keeps(table, [{"clip": "raw/2026-01-02-open.mp4", "src_start_s": 0.0, "src_end_s": 6.0}])
+            dur = edl.program_duration(table)
+            # PNG starts at 2.75s with 0.5s fade-in -> segment cut at 3.0s splits mid-fade-in!
+            edl.add_overlay(table, {
+                "asset": "overlays/card.png", "program_start_s": 2.75, "program_end_s": 5.5,
+                "fade_in": 0.5, "fade_out": 0.5, "role": "graphic",
+            }, expect_duration_s=dur)
+            # 1s 24fps .mov starts at 1.0s, held to 5.0s with 0.5s fade-out -> seg1 enters _hold_tail!
+            edl.add_overlay(table, {
+                "asset": "overlays/intro.mov", "program_start_s": 1.0, "program_end_s": 5.0,
+                "hold_last": True, "fade_out": 0.5, "role": "graphic",
+            }, expect_duration_s=dur)
+
+            import dataclasses
+
+            cues = [("0:00:00.00", "0:00:00.50", "test")]
+            spec = dataclasses.replace(
+                final_export.FINAL_SPEC,
+                timeline=dataclasses.replace(final_export.FINAL_SPEC.timeline, width=160, height=90),
+            )
+            seg0 = final_export.ExportSegment(0, 90)    # 0.0 .. 3.0s
+            seg1 = final_export.ExportSegment(90, 180)  # 3.0 .. 6.0s
+            out0 = work / "seg0.mp4"
+            out1 = work / "seg1.mp4"
+            for idx, (seg, dest) in enumerate(((seg0, out0), (seg1, out1))):
+                cmd = final_export.confirmed_segment_cmd(
+                    root, table, seg, [], [], cues, None, work, idx, dest, test_codec="libx264", spec=spec
+                )
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                final_export._require_segment_frames(dest, seg.frames, first=(idx == 0))
+
+            def sample_rgb(video: Path, frame_idx: int, x: int) -> tuple[int, int, int]:
+                raw = subprocess.check_output([
+                    "ffmpeg", "-v", "error", "-i", str(video),
+                    "-vf", f"select=eq(n\\,{frame_idx})", "-frames:v", "1",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+                ])
+                off = (45 * 160 + x) * 3
+                return raw[off], raw[off + 1], raw[off + 2]
+
+            # seg0 t=2.5s (frame 75): mov is holding last frame on right half (R~240,G~200), left half still blue
+            l_s0 = sample_rgb(out0, 75, 40)
+            r_s0 = sample_rgb(out0, 75, 120)
+            self.assertGreater(l_s0[2], 200)
+            self.assertGreater(r_s0[0], 210)
+            self.assertGreater(r_s0[1], 175)
+
+            # seg1 t=0.0s (frame 0 = global 3.0s): PNG is 50% into 0.5s fade-in on left; mov holds last frame on right
+            l_s1_start = sample_rgb(out1, 0, 40)
+            r_s1_start = sample_rgb(out1, 0, 120)
+            self.assertTrue(80 < l_s1_start[0] < 170, f"expected ~50% red mid-fade-in, got {l_s1_start}")
+            self.assertGreater(r_s1_start[0], 210, f"expected held last frame in seg1, got {r_s1_start}")
+            self.assertGreater(r_s1_start[1], 175, f"expected held last frame green in seg1, got {r_s1_start}")
+
+            # seg1 t=0.5s (frame 15 = global 3.5s): PNG fully opaque red on left; mov still holding last frame on right
+            l_s1_full = sample_rgb(out1, 15, 40)
+            self.assertGreater(l_s1_full[0], 220, f"expected full red, got {l_s1_full}")
+            self.assertLess(l_s1_full[2], 40)
+
+            # seg1 t=1.75s (frame 52 = global 4.75s): mov 50% faded out on right; PNG still full red on left
+            r_s1_mid_out = sample_rgb(out1, 52, 120)
+            self.assertTrue(70 < r_s1_mid_out[0] < 180, f"expected mid fade-out on mov, got {r_s1_mid_out}")
+
+            # seg1 t=2.8s (frame 84 = global 5.8s): both overlays ended -> pure blue background everywhere
+            l_s1_end = sample_rgb(out1, 84, 40)
+            r_s1_end = sample_rgb(out1, 84, 120)
+            self.assertGreater(l_s1_end[2], 220)
+            self.assertLess(l_s1_end[0], 30)
+            self.assertGreater(r_s1_end[2], 220)
+            self.assertLess(r_s1_end[0], 30)
+
 
 class TodoTest(unittest.TestCase):
     def test_later_steps_cannot_skip_ahead(self) -> None:

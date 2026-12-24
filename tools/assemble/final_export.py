@@ -1282,6 +1282,8 @@ def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *,
     end = float(ov["program_end_s"])
     span = end - start
     is_still = _is_still_image(str(ov.get("asset") or ""))
+    hold_last = bool(ov.get("hold_last")) and not is_still
+    hold_tail = bool(ov.get("_hold_tail")) and hold_last
     if ov.get("role") == "stats":
         scale = f"scale=-2:{max(320, int(height * 0.82))}:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=0.82"
         x = ov.get("x") or "40"
@@ -1297,8 +1299,34 @@ def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *,
             scale = f"fps={fps},{scale}"
         x = ov.get("x") or "0"
         y = ov.get("y") or "0"
+
+    chain_parts: list[str] = []
+    if hold_tail:
+        chain_parts.append("reverse,trim=end_frame=1,setpts=PTS-STARTPTS")
+    chain_parts.append(scale)
+    if hold_last:
+        chain_parts.append(f"tpad=stop_mode=clone:stop_duration={span:.6f}")
+    chain_parts.append(f"trim=duration={span:.6f}")
+
+    # Cross-segment exact alpha fade-in / fade-out evaluated in global overlay time.
+    offset = float(ov.get("_src_offset_s") or 0.0)
+    orig_dur = float(ov.get("_orig_duration_s") or span)
+    fade_in = max(0.0, float(ov.get("fade_in") or 0.0))
+    fade_out = max(0.0, float(ov.get("fade_out") or 0.0))
+    fade_filters: list[str] = []
+    if fade_in > 1e-4 and offset < fade_in - 1e-4:
+        fade_filters.append(f"fade=t=in:st=0.000000:d={fade_in:.6f}:alpha=1")
+    fade_out_start = max(0.0, orig_dur - fade_out)
+    if fade_out > 1e-4 and (offset + span) > fade_out_start + 1e-4:
+        fade_filters.append(f"fade=t=out:st={fade_out_start:.6f}:d={fade_out:.6f}:alpha=1")
+    if fade_filters:
+        chain_parts.append(f"setpts=PTS-STARTPTS+{offset:.6f}/TB")
+        chain_parts.extend(fade_filters)
+    chain_parts.append(f"setpts=PTS-STARTPTS+{start:.6f}/TB")
+
+    chain = ",".join(chain_parts)
     return (
-        f"[{index}:v]{scale},trim=duration={span:.6f},setpts=PTS-STARTPTS+{start:.6f}/TB[ol{k}];"
+        f"[{index}:v]{chain}[ol{k}];"
         f"[{vin}][ol{k}]overlay=x={x}:y={y}:eof_action=pass:format=auto"
         f":enable='between(t,{start:.6f},{end:.6f})'[{vout}]"
     )
@@ -1523,6 +1551,88 @@ def _measure_only(args, media_dir: Path) -> int:
     return 0
 
 
+HOLD_TAIL_SEEK_S = 0.5
+
+
+def _parse_rate(raw: str | None) -> float | None:
+    if not raw or raw in ("0/0", "N/A"):
+        return None
+    if "/" in raw:
+        num, den = raw.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d > 0 else None
+        except ValueError:
+            return None
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def probe_video_stream_info(path: Path) -> tuple[float, float]:
+    """Return (duration_s, frame_duration_s) for the primary video stream."""
+    raw = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=avg_frame_rate,r_frame_rate,duration:format=duration",
+            "-of", "json",
+            str(path),
+        ],
+        text=True,
+    )
+    info = json.loads(raw)
+    streams = info.get("streams") or []
+    st = streams[0] if streams else {}
+    dur_raw = st.get("duration")
+    if not dur_raw or dur_raw == "N/A":
+        dur_raw = (info.get("format") or {}).get("duration")
+    dur = float(dur_raw) if (dur_raw and dur_raw != "N/A") else probe_duration(path)
+    rate = _parse_rate(st.get("avg_frame_rate")) or _parse_rate(st.get("r_frame_rate")) or 30.0
+    frame_s = 1.0 / rate if rate > 0 else 1.0 / 30.0
+    return dur, frame_s
+
+
+def resolve_segment_overlays(
+    media_dir: Path,
+    table: dict,
+    *,
+    probe_fn=probe_video_stream_info,
+) -> dict:
+    """Annotate cross-segment hold_last video overlays so input args and filter graph agree."""
+    overlays = table.get("overlays") or []
+    if not overlays:
+        return table
+    cache: dict[Path, tuple[float, float]] = {}
+    resolved: list[dict] = []
+    for ov in overlays:
+        item = dict(ov)
+        if item.get("hold_last"):
+            asset = media_layout.resolve_media_path(
+                media_dir, item["asset"], subdirs=(media_layout.DATA_DIR, media_layout.STILLS_DIR)
+            )
+            if not _is_still_image(asset.name):
+                src_off = float(item.get("_src_offset_s") or 0.0)
+                if src_off > 1e-4:
+                    if "_src_duration_s" in item and "_src_frame_s" in item:
+                        src_dur = float(item["_src_duration_s"])
+                        src_frame_s = float(item["_src_frame_s"])
+                    else:
+                        if asset not in cache:
+                            cache[asset] = probe_fn(asset)
+                        src_dur, src_frame_s = cache[asset]
+                    item["_src_duration_s"] = src_dur
+                    item["_src_frame_s"] = src_frame_s
+                    last_frame_s = max(0.0, src_dur - src_frame_s)
+                    item["_hold_tail"] = src_off >= last_frame_s - 1e-3
+                else:
+                    item["_hold_tail"] = False
+        resolved.append(item)
+    return {**table, "overlays": resolved}
+
+
 def program_input_args(
     media_dir: Path,
     table: dict,
@@ -1569,6 +1679,22 @@ def program_input_args(
         )
         if _is_still_image(asset.name):
             args.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{span:.6f}", "-i", str(asset)])
+        elif ov.get("hold_last"):
+            src_off = float(ov.get("_src_offset_s") or 0.0)
+            hold_tail = ov.get("_hold_tail")
+            src_dur = ov.get("_src_duration_s")
+            if hold_tail is None and src_off > 1e-4:
+                probed_dur, probed_frame_s = probe_video_stream_info(asset)
+                src_dur = probed_dur
+                hold_tail = src_off >= max(0.0, probed_dur - probed_frame_s) - 1e-3
+            if hold_tail:
+                if src_dur is not None and float(src_dur) > HOLD_TAIL_SEEK_S:
+                    args.extend(["-sseof", f"-{HOLD_TAIL_SEEK_S:.6f}"])
+                args.extend(["-i", str(asset)])
+            else:
+                if src_off > 1e-4:
+                    args.extend(["-ss", f"{src_off:.6f}"])
+                args.extend(["-t", f"{span:.6f}", "-i", str(asset)])
         else:
             src_off = float(ov.get("_src_offset_s") or 0.0)
             if src_off > 1e-4:
@@ -1795,17 +1921,20 @@ def segment_program(table: dict, seg: ExportSegment, fps: int = 30) -> tuple[dic
     seg_e = seg.end_frame / fps
     overlays = []
     for ov in table.get("overlays") or []:
-        lo = max(float(ov["program_start_s"]), seg_s)
-        hi = min(float(ov["program_end_s"]), seg_e)
+        orig_start = float(ov["program_start_s"])
+        orig_end = float(ov["program_end_s"])
+        lo = max(orig_start, seg_s)
+        hi = min(orig_end, seg_e)
         if hi - lo <= 1e-4:
             continue
         shifted = dict(ov)
         shifted["program_start_s"] = lo - seg_s
         shifted["program_end_s"] = hi - seg_s
-        if lo > float(ov["program_start_s"]) + 1e-6:
-            shifted["_src_offset_s"] = float(ov.get("_src_offset_s") or 0.0) + (
-                lo - float(ov["program_start_s"])
-            )
+        base_off = float(ov.get("_src_offset_s") or 0.0)
+        orig_dur = float(ov.get("_orig_duration_s") or (orig_end - orig_start))
+        shifted["_orig_duration_s"] = orig_dur
+        if lo > orig_start + 1e-6 or base_off > 1e-6:
+            shifted["_src_offset_s"] = base_off + max(0.0, lo - orig_start)
         overlays.append(shifted)
     sub = {"program": program, "transitions": transitions, "overlays": overlays}
     got = edl.frame_program_duration(sub, fps)
@@ -2091,6 +2220,7 @@ def confirmed_segment_cmd(
     """这一段的 ffmpeg 命令。只打开这段用到的原片和透明层。"""
     fps = spec.timeline.fps
     sub, skips = segment_program(table, seg, fps)
+    sub = resolve_segment_overlays(media_dir, sub)
     full = edl.frame_timeline(table, fps)
     hud_ids = [str(sl["id"]) for sl in full if sl["hud"]]
     if len(hud_ids) != len(alpha_paths) or len(hud_ids) != len(modes):
