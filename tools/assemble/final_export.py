@@ -706,6 +706,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--atten-lim-db", type=float, default=None, help="覆盖降噪最大衰减 dB（如 12 或 8）")
     parser.add_argument("--bgm", default=None, help="可选 BGM 文件路径（启用 bgm 段）")
     parser.add_argument("--bgm-lufs", type=float, default=None, help="覆盖 BGM 目标响度 LUFS（默认 -33）")
+    parser.add_argument("--bgm-start", type=float, default=None, help="分段 BGM 落点秒数（单次播放，不循环不淡出）")
+    parser.add_argument("--bgm-duck-db", type=float, default=None, help="分段 BGM 说话压低 dB（默认 -8）")
     parser.add_argument("--words", default=None, help="显式指定词级时间戳 words.json（用于吸鼻词级保护）")
     args = parser.parse_args(argv)
     try:
@@ -1256,7 +1258,7 @@ def build_program_filter(
     overlay_base = len(openings) + len(alpha_at) + n_whoosh
     for k, ov in enumerate(table.get("overlays") or []):
         nxt = f"vov{k}"
-        parts.append(_program_overlay_chain(overlay_base + k, ov, k, vcur, nxt, height=height))
+        parts.append(_program_overlay_chain(overlay_base + k, ov, k, vcur, nxt, height=height, fps=fps))
         vcur = nxt
     if overlay_count != len(table.get("overlays") or []):
         raise ValueError("overlay input count does not match the program")
@@ -1275,10 +1277,11 @@ def build_program_filter(
     return ";".join(parts)
 
 
-def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *, height: int) -> str:
+def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *, height: int, fps: int = 30) -> str:
     start = float(ov["program_start_s"])
     end = float(ov["program_end_s"])
     span = end - start
+    is_still = _is_still_image(str(ov.get("asset") or ""))
     if ov.get("role") == "stats":
         scale = f"scale=-2:{max(320, int(height * 0.82))}:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=0.82"
         x = ov.get("x") or "40"
@@ -1290,6 +1293,8 @@ def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *,
         opacity = float(ov.get("opacity") or 1)
         if opacity < 1:
             scale += f",colorchannelmixer=aa={opacity:.3f}"
+        if not is_still:
+            scale = f"fps={fps},{scale}"
         x = ov.get("x") or "0"
         y = ov.get("y") or "0"
     return (
@@ -1562,7 +1567,13 @@ def program_input_args(
         asset = media_layout.resolve_media_path(
             media_dir, ov["asset"], subdirs=(media_layout.DATA_DIR, media_layout.STILLS_DIR)
         )
-        args.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{span:.6f}", "-i", str(asset)])
+        if _is_still_image(asset.name):
+            args.extend(["-loop", "1", "-framerate", str(fps), "-t", f"{span:.6f}", "-i", str(asset)])
+        else:
+            src_off = float(ov.get("_src_offset_s") or 0.0)
+            if src_off > 1e-4:
+                args.extend(["-ss", f"{src_off:.6f}"])
+            args.extend(["-t", f"{span:.6f}", "-i", str(asset)])
     return args
 
 
@@ -1791,6 +1802,10 @@ def segment_program(table: dict, seg: ExportSegment, fps: int = 30) -> tuple[dic
         shifted = dict(ov)
         shifted["program_start_s"] = lo - seg_s
         shifted["program_end_s"] = hi - seg_s
+        if lo > float(ov["program_start_s"]) + 1e-6:
+            shifted["_src_offset_s"] = float(ov.get("_src_offset_s") or 0.0) + (
+                lo - float(ov["program_start_s"])
+            )
         overlays.append(shifted)
     sub = {"program": program, "transitions": transitions, "overlays": overlays}
     got = edl.frame_program_duration(sub, fps)
@@ -2159,7 +2174,7 @@ def _should_use_audio_pipeline(args, media_dir: Path) -> bool:
         return False
     explicit = any(
         getattr(args, field, None)
-        for field in ("audio_profile", "no_denoise", "no_de_sniffle", "atten_lim_db", "bgm", "bgm_lufs", "words")
+        for field in ("audio_profile", "no_denoise", "no_de_sniffle", "atten_lim_db", "bgm", "bgm_lufs", "bgm_start", "bgm_duck_db", "words")
     )
     if explicit:
         return True
@@ -2315,6 +2330,8 @@ def _export_from_program(args, media_dir: Path) -> int:
                     atten_lim_db=getattr(args, "atten_lim_db", None),
                     bgm_path=getattr(args, "bgm", None),
                     bgm_lufs=getattr(args, "bgm_lufs", None),
+                    bgm_start_s=getattr(args, "bgm_start", None),
+                    bgm_duck_db=getattr(args, "bgm_duck_db", None),
                 )
                 words_arg = getattr(args, "words", None)
                 audio_path = audio_pipeline.final_audio_path(media_dir)

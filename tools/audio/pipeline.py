@@ -87,9 +87,13 @@ def _stage_extra_sig(stage: StageSpec, ctx: AudioContext) -> str:
         return f"seams={ctx.whoosh_seam_frames()}"
     if stage.name == "bgm":
         p = stage.params.get("path")
+        parts: list[str] = []
         if p and Path(str(p)).is_file():
             st = Path(str(p)).stat()
-            return f"bgm={st.st_size}:{int(st.st_mtime)}"
+            parts.append(f"bgm={st.st_size}:{int(st.st_mtime)}")
+        if stage.params.get("start_s") is not None:
+            parts.append(f"words={ctx.words_sig}")
+        return "|".join(parts)
     return ""
 
 
@@ -468,6 +472,8 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--atten-lim-db", type=float, default=None)
         sp.add_argument("--bgm", default=None, help="Optional AI BGM file path")
         sp.add_argument("--bgm-lufs", type=float, default=None)
+        sp.add_argument("--bgm-start", type=float, default=None, help="Place BGM once at program timestamp (sec), no loop/fade")
+        sp.add_argument("--bgm-duck-db", type=float, default=None, help="Voice ducking dB during segment BGM (default -8)")
         sp.add_argument("--force", action="store_true")
         sp.add_argument("--dry-run", action="store_true")
 
@@ -532,6 +538,8 @@ def main(argv: list[str] | None = None) -> int:
         atten_lim_db=args.atten_lim_db,
         bgm_path=args.bgm,
         bgm_lufs=args.bgm_lufs,
+        bgm_start_s=args.bgm_start,
+        bgm_duck_db=args.bgm_duck_db,
     )
     if args.cmd == "prep":
         run = run_prep(args.media_dir, spec, force=args.force, dry_run=args.dry_run)

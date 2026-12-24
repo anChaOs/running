@@ -500,6 +500,83 @@ def test_recorded_profile_preserved_on_export() -> None:
         assert audio_pipeline.recorded_profile(media) == "raw-bypass"
 
 
+def test_segment_bgm_spec_defaults_soft_knee_and_ramps() -> None:
+    from audio.stages import _merge_speech_windows, _soft_knee_limit, run_bgm_stage
+    from audio.context import AudioContext
+
+    # 1. Spec defaults: full BGM keeps -33.0, segment BGM defaults to -18.5, explicit --bgm-lufs wins
+    spec_full = load_audio_spec("outdoor-run", bgm_path="/tmp/a.wav")
+    bgm_full = [s for s in spec_full.stages if s.name == "bgm"][0]
+    assert bgm_full.params["target_lufs"] == -33.0
+
+    spec_seg = load_audio_spec("outdoor-run", bgm_path="/tmp/a.wav", bgm_start_s=10.0)
+    bgm_seg = [s for s in spec_seg.stages if s.name == "bgm"][0]
+    assert bgm_seg.params["target_lufs"] == -18.5
+    assert bgm_seg.params["start_s"] == 10.0
+
+    spec_ovr = load_audio_spec("outdoor-run", bgm_path="/tmp/a.wav", bgm_start_s=10.0, bgm_lufs=-21.0, bgm_duck_db=-10.0)
+    bgm_ovr = [s for s in spec_ovr.stages if s.name == "bgm"][0]
+    assert bgm_ovr.params["target_lufs"] == -21.0
+    assert bgm_ovr.params["duck_db"] == -10.0
+
+    # 2. _merge_speech_windows merges nearby spans and clips to [win_start, win_end]
+    wins = _merge_speech_windows([(1.0, 1.5), (2.0, 2.5), (5.0, 5.5)], 0.5, 6.0)
+    assert len(wins) == 2
+    assert wins[0][0] < 1.0 and wins[0][1] > 2.5
+
+    # 3. _soft_knee_limit leaves normal levels untouched and enforces ceiling
+    arr = np.array([-1.5, -0.5, 0.0, 0.5, 0.78, 1.2, 2.5], dtype=np.float32)
+    lim = _soft_knee_limit(arr, knee=0.78, ceiling=0.87)
+    assert np.allclose(lim[1:5], arr[1:5], atol=1e-6)
+    assert float(np.max(np.abs(lim))) <= 0.87 + 1e-6
+
+    # 4. _run_segment_bgm_stage: smooth 0.25s lead-in ramp + speech ducking + silent BGM (-inf LUFS) safety
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        sr = 48000
+        # 4s constant ambient tone at 0.2 amplitude
+        t = np.arange(sr * 4, dtype=np.float32) / sr
+        base_tone = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        base_wav = root / "in.wav"
+        silent_bgm = root / "silent.wav"
+        out_wav = root / "out.wav"
+        for path, mono in ((base_wav, base_tone), (silent_bgm, np.zeros(sr * 2, dtype=np.float32))):
+            raw = root / f"{path.stem}.f32"
+            np.column_stack([mono, mono]).astype(np.float32).tofile(str(raw))
+            subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(raw), "-c:a", "pcm_s24le", str(path)],
+                check=True,
+            )
+        ctx = AudioContext(
+            media_dir=root,
+            table={},
+            program_sig="sig",
+            words_path=None,
+            words_sig="none",
+            sample_rate=sr,
+            fps=30,
+            abitrate="192k",
+            cache_dir=root,
+        )
+        res = run_bgm_stage(base_wav, out_wav, ctx, {"path": str(silent_bgm), "start_s": 1.0, "target_lufs": -18.5, "duck_db": -8.0})
+        assert res.metrics["mode"] == "segment"
+        assert res.metrics["in_lufs"] is None  # silent BGM handled cleanly without overflow
+        assert res.metrics["gain_db"] == 0.0
+        # Verify lead-in at start_s=1.0 starts near 1.0 (not hard-stepped to 0.562)
+        raw_out = root / "check.f32"
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-i", str(out_wav), "-ac", "2", "-ar", str(sr), "-f", "f32le", "-c:a", "pcm_f32le", str(raw_out)],
+            check=True,
+        )
+        out_pcm = np.fromfile(str(raw_out), dtype=np.float32).reshape(-1, 2)
+        # First 5ms after start_s=1.0 should remain ~full amplitude (ratio > 0.95 vs before)
+        rms_before = float(np.sqrt(np.mean(out_pcm[int(0.95 * sr) : int(1.0 * sr)] ** 2)))
+        rms_edge = float(np.sqrt(np.mean(out_pcm[int(1.0 * sr) : int(1.01 * sr)] ** 2)))
+        rms_mid = float(np.sqrt(np.mean(out_pcm[int(1.5 * sr) : int(1.6 * sr)] ** 2)))
+        assert rms_edge / rms_before > 0.95, f"Hard step at start_s: {rms_edge / rms_before:.3f}"
+        assert rms_mid / rms_before < 0.65, f"Ambient tuck did not settle: {rms_mid / rms_before:.3f}"
+
+
 if __name__ == "__main__":
     test_spec_profiles_and_overrides()
     test_engine_registry()
@@ -509,4 +586,5 @@ if __name__ == "__main__":
     test_stage_caching_and_final_export_reuse()
     test_xfade_still_source_invalidation_and_words_schema()
     test_recorded_profile_preserved_on_export()
+    test_segment_bgm_spec_defaults_soft_knee_and_ramps()
     print("ok test_audio_pipeline")
