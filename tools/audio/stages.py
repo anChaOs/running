@@ -700,6 +700,19 @@ def _merge_speech_windows(
     return merged
 
 
+def _soft_knee_limit(samples, *, knee: float = 0.78, ceiling: float = 0.87):
+    """Leave samples with |x| <= knee untouched; softly compress peaks above knee toward ceiling."""
+    import numpy as np
+
+    abs_x = np.abs(samples)
+    if not samples.size or float(np.max(abs_x)) <= knee:
+        return samples
+    headroom = max(ceiling - knee, 1e-6)
+    excess = np.maximum(abs_x - knee, 0.0)
+    limited = knee + headroom * np.tanh(excess / headroom)
+    return np.where(abs_x > knee, np.sign(samples) * limited, samples).astype(np.float32, copy=False)
+
+
 def _run_segment_bgm_stage(
     in_wav: Path,
     out_wav: Path,
@@ -712,6 +725,7 @@ def _run_segment_bgm_stage(
 ) -> StageResult:
     """Place a pre-cut BGM once at start_s with pure constant gain (preserving natural tail, zero fade-out)
     and smooth voice-aware ducking during any spoken lines inside the BGM window."""
+    import math
     import numpy as np
 
     target_lufs = float(params.get("target_lufs", -18.5))
@@ -729,8 +743,14 @@ def _run_segment_bgm_stage(
         capture_output=True, text=True, check=True,
     )
     info = _parse_loudnorm_json(meas.stderr)
-    in_lufs = float(info["input_i"])
-    gain_db = target_lufs - in_lufs
+    try:
+        in_lufs = float(info["input_i"])
+    except (KeyError, ValueError):
+        in_lufs = float("-inf")
+    if math.isfinite(in_lufs):
+        gain_db = max(-40.0, min(24.0, target_lufs - in_lufs))
+    else:
+        gain_db = 0.0
     gain_lin = 10.0 ** (gain_db / 20.0)
 
     # Decode both base & BGM to raw float32 stereo PCM at ctx.sample_rate (no external soundfile dep!)
@@ -768,14 +788,23 @@ def _run_segment_bgm_stage(
         amb_lin = 10.0 ** (ambient_atten_db / 20.0)
         base_env = np.ones(n_bgm, dtype=np.float32) * np.float32(amb_lin)
 
-        # Keep natural base volume on the last 4s (soft reverb tail) & before first 0.25s
+        # Smooth 0.25s lead-in from 1.0 -> amb_lin so ambient floor never hard-steps at start_s
+        lead_n = min(int(round(0.25 * sr)), n_bgm)
+        if lead_n > 0:
+            lead_c = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, lead_n, dtype=np.float32))
+            base_env[:lead_n] = 1.0 - (1.0 - amb_lin) * lead_c
+
+        # Keep natural base volume on the last 4.5s (soft reverb tail)
         tail_keep_s = 4.5
         if bgm_dur_s > tail_keep_s:
             tk0 = int(round((bgm_dur_s - tail_keep_s) * sr))
             tk_r = min(int(round(1.5 * sr)), n_bgm - tk0)
             if tk_r > 0:
                 ramp = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, tk_r, dtype=np.float32))
-                base_env[tk0 : tk0 + tk_r] = amb_lin + (1.0 - amb_lin) * ramp
+                base_env[tk0 : tk0 + tk_r] = np.maximum(
+                    base_env[tk0 : tk0 + tk_r],
+                    amb_lin + (1.0 - amb_lin) * ramp,
+                )
                 base_env[tk0 + tk_r :] = 1.0
 
         duck_lin = 10.0 ** (duck_db / 20.0)
@@ -813,17 +842,13 @@ def _run_segment_bgm_stage(
                     1.0 - (1.0 - amb_lin) * c,
                 )
 
-        mixed = base.copy()
         if n_bgm > 0:
-            seg = mixed[i0 : i0 + n_bgm] * base_env[:, None] + bgm[:n_bgm] * bgm_env[:, None]
-            # Soft peak limiter at -1.2 dBFS (0.87)
-            peak = float(np.max(np.abs(seg))) if seg.size else 0.0
-            if peak > 0.87:
-                seg = np.tanh(seg / 0.87) * 0.87
-            mixed[i0 : i0 + n_bgm] = seg
+            seg = base[i0 : i0 + n_bgm] * base_env[:, None] + bgm[:n_bgm] * bgm_env[:, None]
+            # Soft-knee peak limiter at -1.2 dBFS (0.87); leaves normal voice levels untouched
+            base[i0 : i0 + n_bgm] = _soft_knee_limit(seg, knee=0.78, ceiling=0.87)
 
         tmp_out = Path(tmp) / "bgm.wav"
-        mixed.astype(np.float32, copy=False).tofile(str(out_f32))
+        base.astype(np.float32, copy=False).tofile(str(out_f32))
         subprocess.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
@@ -844,7 +869,7 @@ def _run_segment_bgm_stage(
             "mode": "segment",
             "start_s": round(start_s, 3),
             "bgm_dur_s": round(bgm_dur_s, 3),
-            "in_lufs": round(in_lufs, 2),
+            "in_lufs": round(in_lufs, 2) if math.isfinite(in_lufs) else None,
             "target_lufs": target_lufs,
             "gain_db": round(gain_db, 2),
             "duck_windows": len(speech_wins),

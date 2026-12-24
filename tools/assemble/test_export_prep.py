@@ -1368,6 +1368,51 @@ def test_failed_segment_cleans_temp_files_and_partial_output() -> None:
         assert not out.exists()
 
 
+def test_video_overlay_skips_loop_preserves_offset_and_normalizes_fps() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        media = Path(tmp)
+        (media / "raw").mkdir()
+        (media / "overlays").mkdir()
+        (media / "raw" / "run.mp4").write_bytes(b"fake")
+        (media / "overlays" / "card.mov").write_bytes(b"fake")
+        (media / "overlays" / "still.png").write_bytes(b"fake")
+        table = {
+            "program": [
+                {"id": "run-1", "type": "run", "clip": "raw/run.mp4", "src_start_s": 0.0, "src_end_s": 160.0, "program_start_s": 0.0, "hud": False},
+            ],
+            "transitions": [],
+            "overlays": [
+                {"asset": "overlays/card.mov", "program_start_s": 100.0, "program_end_s": 140.0, "x": "0", "y": "0", "role": "graphic"},
+                {"asset": "overlays/still.png", "program_start_s": 10.0, "program_end_s": 20.0, "x": "0", "y": "0", "role": "graphic"},
+            ],
+        }
+        seg0 = final_export.ExportSegment(0, 120 * 30)
+        seg1 = final_export.ExportSegment(120 * 30, 160 * 30)
+        sub0, _ = final_export.segment_program(table, seg0, fps=30)
+        sub1, _ = final_export.segment_program(table, seg1, fps=30)
+
+        # seg0 gets still.png + first 20s of card.mov (offset 0)
+        args0 = final_export.program_input_args(media, sub0, [], final_export.FINAL_SPEC)
+        mov_idx0 = args0.index(str(media / "overlays" / "card.mov"))
+        png_idx0 = args0.index(str(media / "overlays" / "still.png"))
+        assert "-loop" not in args0[max(0, mov_idx0 - 8) : mov_idx0]
+        assert "-loop" in args0[max(0, png_idx0 - 8) : png_idx0]
+
+        # seg1 gets remaining 20s of card.mov with -ss 20.000000
+        assert len(sub1["overlays"]) == 1
+        assert abs(sub1["overlays"][0]["_src_offset_s"] - 20.0) < 1e-4
+        args1 = final_export.program_input_args(media, sub1, [], final_export.FINAL_SPEC)
+        mov_idx1 = args1.index(str(media / "overlays" / "card.mov"))
+        window1 = args1[max(0, mov_idx1 - 6) : mov_idx1]
+        assert "-ss" in window1 and "20.000000" in window1 and "-loop" not in window1
+
+        # Filter chain normalizes video overlays with fps=30, leaves still PNG without fps filter
+        chain_mov = final_export._program_overlay_chain(1, sub1["overlays"][0], 0, "v0", "v1", height=1080, fps=30)
+        chain_png = final_export._program_overlay_chain(1, sub0["overlays"][1], 1, "v0", "v1", height=1080, fps=30)
+        assert "fps=30,format=yuva420p" in chain_mov
+        assert "fps=30" not in chain_png
+
+
 if __name__ == "__main__":
     test_alpha_plan_does_not_need_keeps()
     test_loudness_reuse_allows_a_tiny_cut_only()
@@ -1396,4 +1441,5 @@ if __name__ == "__main__":
     test_wind_chain_keeps_every_wipe_frame()
     test_still_insert_loops_picture_and_feeds_silence()
     test_failed_segment_cleans_temp_files_and_partial_output()
+    test_video_overlay_skips_loop_preserves_offset_and_normalizes_fps()
     print("ok")

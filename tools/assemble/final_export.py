@@ -1258,7 +1258,7 @@ def build_program_filter(
     overlay_base = len(openings) + len(alpha_at) + n_whoosh
     for k, ov in enumerate(table.get("overlays") or []):
         nxt = f"vov{k}"
-        parts.append(_program_overlay_chain(overlay_base + k, ov, k, vcur, nxt, height=height))
+        parts.append(_program_overlay_chain(overlay_base + k, ov, k, vcur, nxt, height=height, fps=fps))
         vcur = nxt
     if overlay_count != len(table.get("overlays") or []):
         raise ValueError("overlay input count does not match the program")
@@ -1277,10 +1277,11 @@ def build_program_filter(
     return ";".join(parts)
 
 
-def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *, height: int) -> str:
+def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *, height: int, fps: int = 30) -> str:
     start = float(ov["program_start_s"])
     end = float(ov["program_end_s"])
     span = end - start
+    is_still = _is_still_image(str(ov.get("asset") or ""))
     if ov.get("role") == "stats":
         scale = f"scale=-2:{max(320, int(height * 0.82))}:force_original_aspect_ratio=decrease,format=rgba,colorchannelmixer=aa=0.82"
         x = ov.get("x") or "40"
@@ -1292,6 +1293,8 @@ def _program_overlay_chain(index: int, ov: dict, k: int, vin: str, vout: str, *,
         opacity = float(ov.get("opacity") or 1)
         if opacity < 1:
             scale += f",colorchannelmixer=aa={opacity:.3f}"
+        if not is_still:
+            scale = f"fps={fps},{scale}"
         x = ov.get("x") or "0"
         y = ov.get("y") or "0"
     return (

@@ -250,10 +250,12 @@ def load_audio_spec(
             if bgm_path is not None:
                 enabled = True
                 s["path"] = str(Path(bgm_path).expanduser().resolve())
-            if bgm_lufs is not None:
-                s["target_lufs"] = float(bgm_lufs)
             if bgm_start_s is not None:
                 s["start_s"] = float(bgm_start_s)
+                if bgm_lufs is None:
+                    s["target_lufs"] = float(s.get("segment_target_lufs", -18.5))
+            if bgm_lufs is not None:
+                s["target_lufs"] = float(bgm_lufs)
             if bgm_duck_db is not None:
                 s["duck_db"] = float(bgm_duck_db)
         stages.append(StageSpec(name=name, enabled=enabled, params=s))
