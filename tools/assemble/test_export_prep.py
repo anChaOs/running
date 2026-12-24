@@ -1413,6 +1413,86 @@ def test_video_overlay_skips_loop_preserves_offset_and_normalizes_fps() -> None:
         assert "fps=30" not in chain_png
 
 
+def test_cross_segment_overlay_fade_and_hold_last_plans() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        media = Path(tmp)
+        (media / "raw").mkdir()
+        (media / "overlays").mkdir()
+        (media / "raw" / "run.mp4").write_bytes(b"fake")
+        (media / "overlays" / "intro.mov").write_bytes(b"fake")
+        (media / "overlays" / "card.png").write_bytes(b"fake")
+        table = {
+            "program": [
+                {"id": "run-1", "type": "run", "clip": "raw/run.mp4", "src_start_s": 0.0, "src_end_s": 300.0, "program_start_s": 0.0, "hud": False},
+            ],
+            "transitions": [],
+            "overlays": [
+                # Spans 3 segments (seg0: 0..120, seg1: 120..240, seg2: 240..300); 120.0 splits fade_in, 240.0 splits fade_out!
+                {
+                    "asset": "overlays/card.png",
+                    "program_start_s": 119.8,
+                    "program_end_s": 240.2,
+                    "fade_in": 0.5,
+                    "fade_out": 0.5,
+                    "role": "graphic",
+                },
+                # 1.2s intro mov held across 110..150s with 0.4s fade-out only
+                {
+                    "asset": "overlays/intro.mov",
+                    "program_start_s": 110.0,
+                    "program_end_s": 150.0,
+                    "hold_last": True,
+                    "fade_out": 0.4,
+                    "role": "graphic",
+                },
+            ],
+        }
+        seg0 = final_export.ExportSegment(0, 120 * 30)
+        seg1 = final_export.ExportSegment(120 * 30, 240 * 30)
+        seg2 = final_export.ExportSegment(240 * 30, 300 * 30)
+        fake_probe = lambda _p: (1.2, 1.0 / 30.0)
+
+        sub0, _ = final_export.segment_program(table, seg0, fps=30)
+        sub0 = final_export.resolve_segment_overlays(media, sub0, probe_fn=fake_probe)
+        sub1, _ = final_export.segment_program(table, seg1, fps=30)
+        sub1 = final_export.resolve_segment_overlays(media, sub1, probe_fn=fake_probe)
+        sub2, _ = final_export.segment_program(table, seg2, fps=30)
+        sub2 = final_export.resolve_segment_overlays(media, sub2, probe_fn=fake_probe)
+
+        # PNG across 3 segments:
+        png0 = next(o for o in sub0["overlays"] if o["asset"].endswith("card.png"))
+        png1 = next(o for o in sub1["overlays"] if o["asset"].endswith("card.png"))
+        png2 = next(o for o in sub2["overlays"] if o["asset"].endswith("card.png"))
+        c_png0 = final_export._program_overlay_chain(1, png0, 0, "v0", "v1", height=1080, fps=30)
+        c_png1 = final_export._program_overlay_chain(1, png1, 0, "v0", "v1", height=1080, fps=30)
+        c_png2 = final_export._program_overlay_chain(1, png2, 0, "v0", "v1", height=1080, fps=30)
+        assert "fade=t=in:st=0.000000:d=0.500000:alpha=1" in c_png0
+        assert "fade=t=out" not in c_png0
+        assert "setpts=PTS-STARTPTS+0.200000/TB,fade=t=in:st=0.000000:d=0.500000:alpha=1,fade=t=out:st=119.900000:d=0.500000:alpha=1" in c_png1
+        assert "fade=t=in" not in c_png2
+        assert "setpts=PTS-STARTPTS+120.200000/TB,fade=t=out:st=119.900000:d=0.500000:alpha=1" in c_png2
+
+        # Short intro .mov with hold_last across seg0 -> seg1:
+        mov0 = next(o for o in sub0["overlays"] if o["asset"].endswith("intro.mov"))
+        mov1 = next(o for o in sub1["overlays"] if o["asset"].endswith("intro.mov"))
+        assert mov0["_hold_tail"] is False
+        assert mov1["_hold_tail"] is True
+        args0 = final_export.program_input_args(media, sub0, [], final_export.FINAL_SPEC)
+        args1 = final_export.program_input_args(media, sub1, [], final_export.FINAL_SPEC)
+        idx0 = args0.index(str(media / "overlays" / "intro.mov"))
+        idx1 = args1.index(str(media / "overlays" / "intro.mov"))
+        assert "-sseof" not in args0[max(0, idx0 - 6) : idx0]
+        assert "-sseof" in args1[max(0, idx1 - 6) : idx1]
+        assert "-ss" not in args1[max(0, idx1 - 6) : idx1]
+        c_mov0 = final_export._program_overlay_chain(2, mov0, 1, "v0", "v1", height=1080, fps=30)
+        c_mov1 = final_export._program_overlay_chain(2, mov1, 1, "v0", "v1", height=1080, fps=30)
+        assert "reverse,trim=end_frame=1" not in c_mov0
+        assert "tpad=stop_mode=clone:stop_duration=10.000000" in c_mov0
+        assert "fade=t=out" not in c_mov0
+        assert "reverse,trim=end_frame=1,setpts=PTS-STARTPTS,fps=30,format=yuva420p,tpad=stop_mode=clone:stop_duration=30.000000" in c_mov1
+        assert "fade=t=out:st=39.600000:d=0.400000:alpha=1" in c_mov1
+
+
 if __name__ == "__main__":
     test_alpha_plan_does_not_need_keeps()
     test_loudness_reuse_allows_a_tiny_cut_only()
@@ -1442,4 +1522,5 @@ if __name__ == "__main__":
     test_still_insert_loops_picture_and_feeds_silence()
     test_failed_segment_cleans_temp_files_and_partial_output()
     test_video_overlay_skips_loop_preserves_offset_and_normalizes_fps()
+    test_cross_segment_overlay_fade_and_hold_last_plans()
     print("ok")
