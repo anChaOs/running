@@ -52,3 +52,6 @@
 
 - 新建并深度扩充概念页 [[赛前断碳与冲碳]]（原始摘要核对稿 `raw/running/physiology/carb-loading-abstracts-2026-11-27.md`，覆盖 23 篇 PubMed/PMC 权威文献）：整合三大国际权威共识（ACSM/AND/DC 2016、ISSN 2017、IAAF 2019 共识与长跑专项综述）、三代冲碳协议演进（Bergström 1967、Sherman 1981、Bussau 2002、Fairchild 2002）、亚细胞与分子机制（Ørtenblad 2013 肌原纤维内糖原-Ca²⁺、Hingst 2018 AMPK/GS）、肝糖原与果糖协同（Gonzalez 2016）、3–5 天维持窗（Goforth 1997、Arnall 2007）、离心肌损伤（Costill 1990、Solem 2025 meta）、低 FODMAP 胃肠策略（Lis 2018）及 90% 实地知行脱节（Sampson 2024）；同步更新 `index.md` 及双向 `related` 互链。
 
+## 2026-12-23
+
+- 新建概念页 [[跑步疲劳与跑不动]]（原始摘要核对稿 `raw/running/physiology/running-fatigue-abstracts-2026-12-23.md`，覆盖 10 篇核心原始文献：Gastin 2001、Spencer & Gastin 2001、Allen/Lamb/Westerblad 2008、Robergs 2004、Millet & Lepers 2004、Amann & Dempsey 2008/2009/2015、Noakes 2012、Marcora 2008/2009、Rapoport 2010、Morton & Callister 2015）：按 4 大类框架（代谢堆积/能量不足/硬件受损/环境与大脑限速）与 100 m 到全马距离谱系梳理「跑不动」机制，明确平地跑步无「单纯缺氧但不堆酸」，撞墙（糖原耗竭）多见于长距离跑者；同步更新 `index.md`。
