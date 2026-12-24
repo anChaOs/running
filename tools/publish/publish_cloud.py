@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -387,6 +388,27 @@ def _saved_result_url(media_dir: Path, platform: str) -> str:
     return str(data.get("url") or "") if isinstance(data, dict) else ""
 
 
+def notify_safe_to_close_lid(slug: str, platforms: list[str], *, enabled: bool = True) -> bool:
+    """Print an unmistakable banner and fire a macOS notification once cloud jobs are triggered."""
+    joined = ", ".join(platforms)
+    _log(
+        f"\n[publish] ✅ GCS 暂存与云端任务已全部触发（{joined}），现在可以放心合盖！"
+    )
+    if not enabled or sys.platform != "darwin":
+        return False
+    title = "跑步成片云端发布"
+    body = f"{slug} 已触发 {joined}，现在可以放心合盖"
+    script = (
+        f"display notification {json.dumps(body, ensure_ascii=False)} "
+        f"with title {json.dumps(title, ensure_ascii=False)} sound name \"Glass\""
+    )
+    try:
+        subprocess.run(["osascript", "-e", script], check=False, timeout=5, capture_output=True)
+        return True
+    except Exception:
+        return False
+
+
 def collect_results(
     media_dir: Path,
     platforms: list[str],
@@ -394,9 +416,11 @@ def collect_results(
     gcloud: str,
     bucket: str,
     yt_cfg: dict[str, Any],
+    bili_cfg: dict[str, Any] | None = None,
     wait: bool,
     poll_interval: int,
     wait_timeout: int,
+    ssh_check_interval: int = 60,
     check_stale_yt: bool = True,
     close_inflight: bool = False,
 ) -> dict[str, tuple[str, str]]:
@@ -423,6 +447,8 @@ def collect_results(
     deadline = start_mono + max(0, wait_timeout)
     yt_run_rec = yt.read_run_record(media_dir) if "youtube" in pending else {}
     yt_exec_name = str(yt_run_rec.get("execution_name") or "")
+    bili_run_id = bc.read_run_id(media_dir) or "" if "bilibili" in pending else ""
+    last_ssh_check = start_mono - max(0, ssh_check_interval - 30)
 
     while pending:
         still_pending: list[str] = []
@@ -489,6 +515,44 @@ def collect_results(
                         _log(f"[publish] Bilibili INVALID RESULT: {detail}", err=True)
                         results["bilibili"] = ("error", detail)
                     else:
+                        if (
+                            wait
+                            and bili_cfg is not None
+                            and bili_cfg.get("runner") == "ssh"
+                            and bili_cfg.get("ssh_host")
+                            and (time.monotonic() - last_ssh_check) >= max(1, ssh_check_interval)
+                        ):
+                            last_ssh_check = time.monotonic()
+                            ssh_state, ssh_detail = bc.check_ssh_worker_status(
+                                str(bili_cfg["ssh_host"]),
+                                slug=media_dir.name,
+                                run_id=bili_run_id,
+                            )
+                            if ssh_state == "running" and ssh_detail:
+                                _log(f"[publish] Bilibili ({bili_cfg['ssh_host']}) progress: {ssh_detail}")
+                            elif ssh_state == "dead":
+                                # Re-check GCS once to avoid race if worker exited right after writing result.
+                                r_state, r_payload, r_detail = bc.fetch_result_once(
+                                    media_dir, gcloud=gcloud, bucket=bucket
+                                )
+                                if r_state == "ok" and r_payload is not None:
+                                    bc.record_bilibili_result(
+                                        media_dir, r_payload, state="ok", close_inflight=close_inflight
+                                    )
+                                    url = str(r_payload.get("url") or "")
+                                    _log(f"[publish] Bilibili DONE: {url}")
+                                    results["bilibili"] = ("ok", url)
+                                    continue
+                                if r_state == "error" and r_payload is not None:
+                                    bc.record_bilibili_result(media_dir, r_payload, state="error")
+                                    _log(f"[publish] Bilibili FAILED: {r_detail}", err=True)
+                                    results["bilibili"] = ("error", r_detail)
+                                    continue
+                                err_msg = f"remote ssh worker exited without result ({bili_cfg['ssh_host']}): {ssh_detail or 'no log'}"
+                                log_timeline.fail(media_dir, bu.STEP, rc=1, note=err_msg)
+                                _log(f"[publish] Bilibili FAILED: {err_msg}", err=True)
+                                results["bilibili"] = ("error", err_msg)
+                                continue
                         still_pending.append("bilibili")
             except Exception as exc:
                 if wait:
@@ -628,6 +692,9 @@ def cmd_upload(args: argparse.Namespace) -> int:
         print_summary(slug, summary)
         return 1 if any_error else 0
 
+    if triggered_ok and not any_error:
+        notify_safe_to_close_lid(slug, triggered_ok, enabled=bool(getattr(args, "notify", True)))
+
     # Step 4: Automatically poll & record results (unless --no-wait or result omitted from --steps)
     if plan["do_result"]:
         poll_targets = triggered_ok if plan["trigger_platforms"] else plan["result_platforms"]
@@ -639,6 +706,7 @@ def cmd_upload(args: argparse.Namespace) -> int:
                 gcloud=gcloud,
                 bucket=bucket,
                 yt_cfg=yt_cfg,
+                bili_cfg=bili_cfg,
                 wait=True,
                 poll_interval=args.poll_interval,
                 wait_timeout=args.wait_timeout,
@@ -686,6 +754,7 @@ def cmd_result(args: argparse.Namespace) -> int:
         gcloud=gcloud,
         bucket=bucket,
         yt_cfg=yt_cfg,
+        bili_cfg=bili_cfg,
         wait=args.wait,
         poll_interval=args.poll_interval,
         wait_timeout=args.wait_timeout,
@@ -762,6 +831,12 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Poll cloud results automatically and record todo/timeline (default: True; use --no-wait to exit right after triggering)",
+    )
+    sp_up.add_argument(
+        "--notify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Send a macOS notification with sound once cloud uploaders are triggered and it is safe to close the lid (default: True)",
     )
     sp_up.add_argument("--poll-interval", type=int, default=15, help="Seconds between result polls (default: 15)")
     sp_up.add_argument("--wait-timeout", type=int, default=1800, help="Max seconds to wait for cloud results (default: 1800)")

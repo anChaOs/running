@@ -410,6 +410,7 @@ def build_ssh_execute_cmd(
         "--slug", shlex.quote(slug),
         "--bucket", shlex.quote(bucket),
         "--cookie-file", f"{rdir}/cookies.json",
+        "--sa-key-file", f"{rdir}/gcs-sa.json",
         "--token-file", shlex.quote(token_path),
         "--line", shlex.quote(line),
         "--limit", str(limit),
@@ -605,6 +606,70 @@ def cmd_upload(args: argparse.Namespace) -> int:
         flush=True,
     )
     return 0
+
+
+def check_ssh_worker_status(
+    ssh_host: str,
+    *,
+    slug: str,
+    run_id: str = "",
+    timeout_s: int = 10,
+) -> tuple[str, str]:
+    """Probe remote SSH host for ssh_worker liveness and latest log line.
+
+    Returns ('running' | 'dead' | 'unknown', detail).
+    Never raises on transient SSH or network errors.
+    """
+    pid_path = f"/tmp/bili-upload-{slug}.pid"
+    log_path = f"/tmp/bili-upload-{slug}.log"
+    remote_py = (
+        "import json, os, pathlib, subprocess\n"
+        f"pid_p = pathlib.Path({pid_path!r})\n"
+        f"log_p = pathlib.Path({log_path!r})\n"
+        f"want_run = {run_id!r}\n"
+        f"slug = {slug!r}\n"
+        "alive = False\n"
+        "if pid_p.is_file():\n"
+        "    try:\n"
+        "        info = json.loads(pid_p.read_text(encoding='utf-8'))\n"
+        "        pid = int(info.get('pid') or 0)\n"
+        "        got_run = str(info.get('run_id') or '')\n"
+        "        if pid > 0 and (not want_run or not got_run or got_run == want_run):\n"
+        "            os.kill(pid, 0)\n"
+        "            alive = True\n"
+        "    except Exception:\n"
+        "        alive = False\n"
+        "if not alive:\n"
+        "    pat = f'ssh_worker.py.*--slug {slug}'\n"
+        "    rc = subprocess.run(['pgrep', '-f', pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode\n"
+        "    alive = (rc == 0)\n"
+        "tail = ''\n"
+        "if log_p.is_file():\n"
+        "    lines = [ln.strip() for ln in log_p.read_text(encoding='utf-8', errors='replace').splitlines() if ln.strip()]\n"
+        "    tail = ' | '.join(lines[-3:]) if not alive else (lines[-1] if lines else '')\n"
+        "print(json.dumps({'alive': alive, 'tail': tail}, ensure_ascii=False))\n"
+    )
+    cmd = [
+        "ssh",
+        "-o", "ConnectTimeout=8",
+        "-o", "BatchMode=yes",
+        ssh_host,
+        f"python3 -c {shlex.quote(remote_py)}",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except Exception as exc:
+        return "unknown", f"ssh probe error: {exc}"
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        err = (proc.stderr or "").strip() or f"ssh rc={proc.returncode}"
+        return "unknown", err
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+    except json.JSONDecodeError as exc:
+        return "unknown", f"invalid probe output: {exc}"
+    alive = bool(data.get("alive"))
+    tail = str(data.get("tail") or "").strip()
+    return ("running" if alive else "dead"), tail
 
 
 def fetch_result_once(
