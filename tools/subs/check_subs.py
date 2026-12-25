@@ -113,10 +113,10 @@ def main() -> int:
             add(warn, "多行", c, i)
         ov = txt_to_ass.overflow_kind(c.text)
         if ov == "frame":
-            w_px = int(round(txt_to_ass.line_width_px(c.text)))
+            w_px = int(round(txt_to_ass.max_line_width_px(c.text)))
             add(warn, "出画", c, i, f"估算宽 {w_px}px > {txt_to_ass.safe_width_px(hud_safe=False)}px，只拆不改字、勿改两行")
         elif ov == "hud":
-            w_px = int(round(txt_to_ass.line_width_px(c.text)))
+            w_px = int(round(txt_to_ass.max_line_width_px(c.text)))
             add(warn, "撞HUD", c, i, f"估算宽 {w_px}px > {txt_to_ass.safe_width_px(hud_safe=True)}px，跑中段会压近左列 HUD 跑鞋栏，建议拆行")
         if BRACKETS.search(c.text):
             add(warn, "括号（用户注释就保留，agent 加的才删）", c, i, BRACKETS.search(c.text).group(0))

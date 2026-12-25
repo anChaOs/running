@@ -2,7 +2,7 @@
 """封面三比例排版：真人抠图 + 创意底 + 大字 → 16:9 / 4:3 / 3:4。
 
 这是图像模型不可用时的断路备用，不是频道封面的默认样子。
-默认不再画粗白贴纸边，也不再用琥珀金大字。旧样式仅在 --legacy-sticker 启用。
+默认采用无描边纸白大字 + 软投影；粗白贴纸边与琥珀金大字仅在 --legacy-sticker 启用。
   - 人像：已抠好的 RGBA PNG（推荐），或原自拍 + 本机装了 rembg 时自动抠
   - 背景：AI／设计底图（任意尺寸，按比例 cover 裁切；不要用 HUD preview）
   - 字：多行封面句分出焦点（更大、纸白、略松字距、软投影），其余行更小且换色；
@@ -108,7 +108,7 @@ def parse_title_color(text: str) -> tuple[int, int, int, int]:
 
 
 _NUMBER_HOOK = re.compile(
-    r"^(?:\d[\d./:%.'’′]*|\d[\d.]*(?:km|公里|千米|%|％))$",
+    r"^(?:\d[\d./:%.'’′\"”″+]*|\d[\d.]*(?:km|公里|千米|%|％)\+?)$",
     re.IGNORECASE,
 )
 
@@ -213,6 +213,8 @@ def layout_title(
     font_path: str | Path,
     focal_size: int,
     styles: list[LineStyle],
+    *,
+    sticker: bool = False,
 ) -> TitleLayout:
     sizes = [max(8, int(round(focal_size * style.scale))) for style in styles]
     for i, style in enumerate(styles):
@@ -221,7 +223,8 @@ def layout_title(
     widths: list[int] = []
     for line, style, size in zip(lines, styles, sizes):
         font = ImageFont.truetype(str(font_path), size)
-        widths.append(tracked_width(font, line, glyph_tracking(size, style.track_em), line_stroke(size, style.focal)))
+        stroke = line_stroke(size, style.focal) if sticker else 0
+        widths.append(tracked_width(font, line, glyph_tracking(size, style.track_em), stroke))
     gap = max(4, int(round(focal_size * 0.14))) if len(lines) > 1 else 0
     block_h = sum(sizes) + gap * (len(sizes) - 1)
     return TitleLayout(styles, sizes, widths, gap, max(widths, default=0), block_h)
@@ -293,7 +296,13 @@ def load_person(path: Path, *, cache_dir: Path | None = None) -> Image.Image:
     return cut
 
 
-def precheck_title(lines: list[str], font_path: str | Path, focal_color: tuple[int, int, int, int]) -> None:
+def precheck_title(
+    lines: list[str],
+    font_path: str | Path,
+    focal_color: tuple[int, int, int, int],
+    *,
+    sticker: bool = False,
+) -> None:
     """在耗时抠图之前先做快速字号预检，明显放不下时 0.05 秒直接失败。"""
     for _name, W, H, layout in FORMATS:
         margin = int(min(W, H) * 0.05)
@@ -310,7 +319,7 @@ def precheck_title(lines: list[str], font_path: str | Path, focal_color: tuple[i
         min_px = max(int(H * TITLE_MIN_FRAC[layout]), -(-THUMB_MIN_PX * W // THUMB_W))
         if fit_title(
             lines, font_path, box_w, box_h, min_px, int(H * 0.30), focal_color,
-            frame_h=H, margin=margin, bottom=bottom,
+            frame_h=H, margin=margin, bottom=bottom, sticker=sticker,
         ) is None:
             raise SystemExit(
                 f"{W}x{H}：封面句在最小字号 {min_px}px 下放不下（{lines}）。"
@@ -405,9 +414,10 @@ def text_gap_above_person(frame_h: int) -> int:
     return max(12, int(frame_h * 0.035))
 
 
-def title_ink_overflow(size: int) -> int:
+def title_ink_overflow(size: int, *, sticker: bool = False) -> int:
     """末行描边、投影和模糊会伸出 em 框，竖版要算进人物头顶的空隙。"""
-    return line_stroke(size, True) + max(3, size // 18) + max(2, size // 30)
+    stroke = line_stroke(size, True) if sticker else 0
+    return stroke + max(3, size // 18) + max(2, size // 30)
 
 
 def fit_title(
@@ -422,6 +432,7 @@ def fit_title(
     frame_h: int = 0,
     margin: int = 0,
     bottom: int | None = None,
+    sticker: bool = False,
 ):
     """二分焦点行字号。次行按 title_styles 缩小，整块仍要落进字框。
 
@@ -431,12 +442,12 @@ def fit_title(
     lo, hi, best = min_px, max_px, None
     while lo <= hi:
         mid = (lo + hi) // 2
-        layout = layout_title(lines, font_path, mid, styles)
+        layout = layout_title(lines, font_path, mid, styles, sticker=sticker)
         ok = layout.block_w <= box_w and layout.block_h <= box_h
         if ok and bottom is not None:
             s_size = max(int(mid * SERIES_RATIO), int(frame_h * SERIES_MIN_FRAC))
             ty = margin + int(s_size * 1.4)
-            ok = ty + layout.block_h + title_ink_overflow(mid) <= bottom
+            ok = ty + layout.block_h + title_ink_overflow(mid, sticker=sticker) <= bottom
         if ok:
             best, lo = mid, mid + 1
         else:
@@ -529,14 +540,14 @@ def compose(bg, person_ol, lines, series, font_path, W, H, layout, side, title_c
     min_px = max(int(H * TITLE_MIN_FRAC[layout]), -(-THUMB_MIN_PX * W // THUMB_W))
     size = fit_title(
         lines, font_path, box_w, box_h, min_px, int(H * 0.30), focal,
-        frame_h=H, margin=margin, bottom=text_bottom,
+        frame_h=H, margin=margin, bottom=text_bottom, sticker=sticker,
     )
     if size is None:
         raise SystemExit(
             f"{W}x{H}：封面句在最小字号 {min_px}px 下放不下（{lines}）。"
             "按规则不缩字：用 | 多断一行，或减字。")
     styles = title_styles(lines, focal)
-    placed = layout_title(lines, font_path, size, styles)
+    placed = layout_title(lines, font_path, size, styles, sticker=sticker)
     s_size = max(int(size * SERIES_RATIO), int(H * SERIES_MIN_FRAC))
     ty = margin + int(s_size * 1.4)
     if layout == "landscape":
@@ -583,7 +594,7 @@ def _compose(args) -> int:
     color = parse_title_color(args.title_color)
     if sticker and (_near(color[:3], FOCAL_RGB) or _near(color[:3], (255, 255, 255))):
         color = (*LEGACY_FOCAL, 255)
-    precheck_title(lines, args.font, color)
+    precheck_title(lines, args.font, color, sticker=sticker)
     work = out / "cover-work"
     work.mkdir(parents=True, exist_ok=True)
     person = load_person(Path(args.person).expanduser(), cache_dir=work)

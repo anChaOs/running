@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """破三实验室「暖墨沙」动效信息卡片统一渲染与入表工具。
 
-将 2026-12-23 / 2026-12-24 已验证的渐进式透明卡片风格沉淀为声明式工具：
-  - 统一复刻左列 HUD 的暖墨沙色板（#4D311E / #704E34 / #F6EFE4 / #E8C9A4）与 Source Han Sans SC Heavy
-  - 强制安全区检查：避开左列 HUD（x >= 320）、顶轨（y >= 130）与底部字幕带（bottom <= 890）
-  - 默认配合 final_export --hold-last 模式：只渲 ~1.1s 入场滑入与逐行展开透明 .mov（qtrle），
-    导出时自动末帧定格至整段停留时长并做 alpha 淡出，渲染速度提升 ~20x
+声明式渲染与左列 HUD 统一视觉语言的透明信息卡片：
+  - 复刻左列 HUD 的暖墨沙色板（#4D311E / #704E34 / #F6EFE4 / #E8C9A4）与 Source Han Sans SC Heavy
+  - 强制安全区检查：避开左列 HUD（x >= 320）、左上地图（x >= 420 或 y >= 420）、顶轨（y >= 130）与底部字幕带（bottom <= 890）
+  - 默认配合 hold_last 入表模式：只渲 ~1.1s 入场滑入与逐行展开透明 .mov（qtrle），
+    导出时自动末帧定格至整段停留时长并做 alpha 淡出
   - 自动生成静态 PNG 与 2 列预览拼图（preview/cards-preview.jpg），供 Agent read_file 自检
   - 支持 --register 一键把所有卡片写入 logs/program.json（带 hold_last + fade_out + expect_duration）
 
@@ -54,8 +54,10 @@ H = FINAL_SPEC.timeline.height
 FPS = FINAL_SPEC.timeline.fps
 FONT_PATH = TOOLS_DIR / "hud/fonts/SourceHanSansSC-Heavy.otf"
 
-# 安全区边界（1920x1080）：避开左列 HUD (x=40..290)、顶轨 (y=40..117)、底部字幕带 (y>=900)
+# 安全区边界（1920x1080）：避开左列面板 (x=40..290)、左上地图 (x=40..400, y=40..400)、顶轨 (y=40..117)、底部字幕带 (y>=900)
 SAFE_MIN_X = 320
+MAP_SAFE_MAX_X = 420
+MAP_SAFE_MAX_Y = 420
 SAFE_MAX_X = 1880
 SAFE_MIN_Y = 130
 SAFE_MAX_BOTTOM = 890
@@ -124,6 +126,8 @@ def validate_safe_zone(card_x: int, card_y: int, card_w: int, row_count: int) ->
     h = card_height(row_count, reveal_p=1.0)
     if card_x < SAFE_MIN_X:
         problems.append(f"card_x={card_x} < {SAFE_MIN_X}（会侵入左列 HUD 区）")
+    if card_x < MAP_SAFE_MAX_X and card_y < MAP_SAFE_MAX_Y:
+        problems.append(f"card ({card_x},{card_y}) 侵入左上地图区（x<{MAP_SAFE_MAX_X} 且 y<{MAP_SAFE_MAX_Y}）")
     if card_x + card_w > SAFE_MAX_X:
         problems.append(f"card right={card_x + card_w} > {SAFE_MAX_X}（贴近右缘）")
     if card_y < SAFE_MIN_Y:
@@ -131,6 +135,41 @@ def validate_safe_zone(card_x: int, card_y: int, card_w: int, row_count: int) ->
     if card_y + h > SAFE_MAX_BOTTOM:
         problems.append(f"card bottom={card_y + h} > {SAFE_MAX_BOTTOM}（会压到底部字幕带，请减少行数或上移 card_y）")
     return problems
+
+
+def _check_card_text_fit(
+    card_spec: dict,
+    *,
+    total_categories: int | None,
+    card_w: int,
+) -> list[str]:
+    """检测标题与行文是否超出卡片可用宽度，返回提醒列表。"""
+    warnings: list[str] = []
+    probe = ImageDraw.Draw(Image.new("RGBA", (16, 16)))
+    stem = str(card_spec.get("stem") or "card")
+    badge_text = str(card_spec.get("badge") or "")
+    if not badge_text and card_spec.get("cat_idx") is not None and total_categories:
+        badge_text = f"{card_spec['cat_idx']} / {total_categories}"
+    badge_w = 0
+    if badge_text:
+        bb = probe.textbbox((0, 0), badge_text, font=get_font(15))
+        badge_w = (bb[2] - bb[0]) + 24 + 12
+    title_avail = card_w - 48 - 24 - badge_w
+    tbb = probe.textbbox((0, 0), str(card_spec.get("title") or ""), font=get_font(42))
+    if (tbb[2] - tbb[0]) > title_avail:
+        warnings.append(f"{stem}: 标题「{card_spec.get('title')}」可能撞到右上角标或右缘（建议精简标题或加宽 card_w）")
+    row_avail = card_w - 52 - 30 - 14
+    for idx, row in enumerate(card_spec.get("rows") or [], 1):
+        rt = str(row.get("title") or "")
+        rbb = probe.textbbox((0, 0), rt, font=get_font(19))
+        if (rbb[2] - rbb[0]) > row_avail:
+            warnings.append(f"{stem} 第 {idx} 行标题超宽：「{rt}」")
+        sub = str(row.get("sub") or "")
+        if sub:
+            sbb = probe.textbbox((0, 0), sub, font=get_font(13))
+            if (sbb[2] - sbb[0]) > row_avail:
+                warnings.append(f"{stem} 第 {idx} 行副标题超宽：「{sub}」")
+    return warnings
 
 
 def _render_row(
@@ -243,7 +282,8 @@ def draw_card(
             row_alpha = clamp01(reveal_p * 1.25) * master_alpha
             row_img = _render_row(rows[-1], accent, rw, rh, row_alpha, scale)
             vis_h = max(1, int(round(rh * reveal_p)))
-            slide_y = int(round((1.0 - reveal_p) * 14 * scale))
+            max_bottom = oy + ch - BOTTOM_PAD * scale
+            slide_y = min(int(round((1.0 - reveal_p) * 14 * scale)), max(0, max_bottom - cur_y - vis_h))
             cropped = row_img.crop((0, 0, rw, min(rh, vis_h)))
             card.alpha_composite(cropped, (ox + 26 * scale, cur_y + slide_y))
 
@@ -276,7 +316,11 @@ def render_entrance_mov(
     intro_dur = max(in_dur, reveal_start + reveal_dur) + 0.15  # ~1.10s
 
     if full_duration:
+        if card_spec.get("start_s") is None or card_spec.get("end_s") is None:
+            raise SystemExit(f"卡片 {card_spec.get('stem')} 使用 --full-duration 必须提供 start_s 与 end_s")
         dur_s = float(card_spec["end_s"]) - float(card_spec["start_s"])
+        if dur_s <= 0:
+            raise SystemExit(f"卡片 {card_spec.get('stem')} end_s 必须大于 start_s")
     else:
         dur_s = intro_dur
 
@@ -293,13 +337,14 @@ def render_entrance_mov(
     ).tobytes()
 
     out_mov.parent.mkdir(parents=True, exist_ok=True)
+    tmp_mov = out_mov.with_suffix(".part.mov")
     cmd = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{W}x{H}", "-pix_fmt", "rgba", "-r", str(FPS),
         "-i", "-",
         "-c:v", "qtrle", "-pix_fmt", "argb",
-        str(out_mov),
+        str(tmp_mov),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
@@ -334,11 +379,21 @@ def render_entrance_mov(
                 reveal_p=rev_p,
             )
             proc.stdin.write(frame.tobytes())
-    finally:
         proc.stdin.close()
-    rc = proc.wait()
+        rc = proc.wait()
+    except BaseException:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        proc.kill()
+        proc.wait()
+        tmp_mov.unlink(missing_ok=True)
+        raise
     if rc != 0:
+        tmp_mov.unlink(missing_ok=True)
         raise RuntimeError(f"ffmpeg failed for {out_mov} rc={rc}")
+    tmp_mov.replace(out_mov)
     return out_mov
 
 
@@ -352,21 +407,26 @@ def build_preview_sheet(
 ) -> Path:
     if not frames:
         raise ValueError("no frames for preview sheet")
-    max_h = max(card_height(len(spec.get("rows") or [])) for spec, _ in frames)
-    crop_x1 = max(0, card_x - 36)
-    crop_y1 = max(0, card_y - 24)
-    crop_x2 = min(W, card_x + card_w + 36)
-    crop_y2 = min(H, card_y + max_h + 32)
-    tile_w = crop_x2 - crop_x1
-    tile_h = crop_y2 - crop_y1
-    cols = min(2, len(frames))
-    rows = (len(frames) + cols - 1) // cols
+    crops: list[Image.Image] = []
+    for spec, fr in frames:
+        cx = int(spec.get("card_x", card_x))
+        cy = int(spec.get("card_y", card_y))
+        cw = int(spec.get("card_w", card_w))
+        ch = card_height(len(spec.get("rows") or []))
+        x1 = max(0, cx - 36)
+        y1 = max(0, cy - 24)
+        x2 = min(W, cx + cw + 36)
+        y2 = min(H, cy + ch + 32)
+        crops.append(fr.crop((x1, y1, x2, y2)))
+    tile_w = max(c.width for c in crops)
+    tile_h = max(c.height for c in crops)
+    cols = min(2, len(crops))
+    rows = (len(crops) + cols - 1) // cols
     grid = Image.new("RGB", (tile_w * cols, tile_h * rows), (24, 30, 38))
-    for idx, (_spec, fr) in enumerate(frames):
+    for idx, crop in enumerate(crops):
         r, c = divmod(idx, cols)
-        crop = fr.crop((crop_x1, crop_y1, crop_x2, crop_y2))
-        tile = Image.new("RGBA", crop.size, (28, 36, 46, 255))
-        tile.alpha_composite(crop)
+        tile = Image.new("RGBA", (tile_w, tile_h), (28, 36, 46, 255))
+        tile.alpha_composite(crop, ((tile_w - crop.width) // 2, (tile_h - crop.height) // 2))
         grid.paste(tile.convert("RGB"), (c * tile_w, r * tile_h))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     grid.save(out_path, quality=92)
@@ -399,6 +459,8 @@ def render_from_spec(
         issues = validate_safe_zone(cx, cy, cw, len(card.get("rows") or []))
         if issues:
             raise SystemExit(f"卡片 {card.get('stem')} 越过安全区：" + "；".join(issues))
+        for wmsg in _check_card_text_fit(card, total_categories=total_cats, card_w=cw):
+            print(f"[warn] {wmsg}", file=sys.stderr)
 
     static_dir = out_root / "static"
     anim_dir = out_root / "animated"
@@ -438,6 +500,7 @@ def render_from_spec(
     if register_media_dir is not None and not static_only:
         table = edl.load_media(register_media_dir)
         dur = edl.program_duration(table)
+        registered = 0
         for card, mov in mov_paths:
             if card.get("start_s") is None or card.get("end_s") is None:
                 continue
@@ -451,8 +514,12 @@ def render_from_spec(
                 "fade_out": fade_out if not full_duration else None,
             }
             table = edl.add_overlay(table, ov, expect_duration_s=dur)
+            registered += 1
+        problems = edl.validate(table, require_frozen=False, check_subs_stale=False)
+        if problems:
+            raise SystemExit("卡片入表后时间表校验失败：" + "；".join(problems))
         edl.save(register_media_dir, table)
-        print(f"[register] 已写入 {len(mov_paths)} 条动效卡片到 logs/program.json（hold_last={not full_duration}）")
+        print(f"[register] 已写入 {registered} 条动效卡片到 logs/program.json（hold_last={not full_duration}）")
 
     return {"preview": str(sheet), "count": len(cards)}
 
@@ -462,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--spec", required=True, help="卡片定义 JSON（如 <media>/overlays/cards.json）")
     ap.add_argument("--out-dir", help="输出根目录（默认 --spec 所在目录）")
     ap.add_argument("--static-only", action="store_true", help="只出静态 PNG 与预览拼图，不编码 .mov")
-    ap.add_argument("--full-duration", action="store_true", help="按整段时长渲染完整 .mov（默认只渲 ~1.1s 入场配 --hold-last）")
+    ap.add_argument("--full-duration", action="store_true", help="按整段时长渲染完整 .mov（默认只渲 ~1.1s 入场配 hold_last）")
     ap.add_argument("--register", action="store_true", help="渲染完直接写入 --media-dir 的 logs/program.json")
     ap.add_argument("--media-dir", help="配合 --register 使用的媒体目录")
     ap.add_argument("--fade-out", type=float, default=0.35, help="hold-last 模式下末段淡出秒数（默认 0.35）")
@@ -471,6 +538,8 @@ def main(argv: list[str] | None = None) -> int:
     spec_path = Path(args.spec).expanduser().resolve()
     out_root = Path(args.out_dir).expanduser().resolve() if args.out_dir else spec_path.parent
     media_dir = Path(args.media_dir).expanduser().resolve() if args.media_dir else None
+    if args.register and args.static_only:
+        raise SystemExit("--static-only 不能与 --register 同传（静态预览不生成 .mov，不会写入 program.json）")
     if args.register and media_dir is None:
         raise SystemExit("--register 需要同时传 --media-dir")
     render_from_spec(

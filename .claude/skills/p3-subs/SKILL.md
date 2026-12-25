@@ -14,7 +14,7 @@ description: 字幕支路：AGY 多模态直出已断行字幕（支持自定义
 - 不要用 `talk.md` / `script.md` 估时间、改口播用词或写简介
 - 不要换一种表达、压缩口语/口头禅（「完全」「其实」「大概」等），或自己加括号注释；**用户手改加的括号注释必须原样保留**
 - 不要信任多模态 LLM 自估时间戳直接交成片；真实口型时间一律交阶段二 `force_align.py` 对齐
-- 不要用非多模态模型（如 `claude-*`）听音频；阶段二对齐或离线回退 Whisper 时禁止 `tiny/base/small/medium`（默认 `large-v3-turbo`，词级缓存绑定引擎与模型文件大小）；不要在这里烧字或修响度
+- 不要用非多模态模型（如 `claude-*`）听音频；对齐或离线回退 Whisper 禁止 `tiny/base/small/medium`（默认 `large-v3-turbo`）；不要在这里烧字或修响度
 - 不要为了转写去拼 `review-preview.mp4`；没有对得上当前时间表的 wav / edl 就停
 
 ## 前置与依赖

@@ -109,6 +109,9 @@ def test_hud_and_frame_safe_width():
     # 中英数字混排按像素估算，16 字符但很窄不会误报撞 HUD
     assert ta.overflow_kind("跑了15.98公里均配5分35") is None
     assert ta.overflow_kind("pace 4:30") is None
+    # 多行按单行最大宽估算，与 overflow_kind 一致
+    assert ta.max_line_width_px("一" * 10 + "\\N" + "一" * 10) == ta.line_width_px("一" * 10)
+    assert ta.overflow_kind("一" * 10 + "\\N" + "一" * 10) is None
 
 
 def test_header_starts_with_script_info():

@@ -410,7 +410,7 @@ def get_model(model_dir: Path, compute_type: str = "int8"):
 
         ensure_model(model_dir)
         _model = WhisperModel(str(model_dir), device="cpu", compute_type=compute_type)
-        _model_ident = ident
+        _model_ident = model_identity(model_dir)
     return _model
 
 
@@ -506,10 +506,11 @@ def cached_words(wav: Path, model_dir: Path, cache: Path | None, prompt: str | N
     print(f"[asr] 完成，用时 {time.time() - t0:.0f}s，{len(words)} 个词", file=sys.stderr)
     if cache:
         cache.parent.mkdir(parents=True, exist_ok=True)
+        fresh_key = words_cache_key(wav, model_dir, prompt)
         cache.write_text(
             json.dumps(
                 {
-                    "key": key,
+                    "key": fresh_key,
                     "engine": ENGINE_ID,
                     "model": model_identity(model_dir),
                     "words": [w.__dict__ for w in words],

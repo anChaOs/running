@@ -97,6 +97,9 @@ class ComposeCoverTest(unittest.TestCase):
         self.assertTrue(cc._hook_line("10km"))
         self.assertTrue(cc._hook_line("10公里"))
         self.assertTrue(cc._hook_line("3:30"))
+        self.assertTrue(cc._hook_line("300+"))
+        self.assertTrue(cc._hook_line("10km+"))
+        self.assertTrue(cc._hook_line("4'15\""))
         self.assertTrue(cc._hook_line("Go Ultra"))
         self.assertEqual(cc.focal_index(["为什么", "第3次", "还是慢"]), 2)
 
@@ -113,6 +116,10 @@ class ComposeCoverTest(unittest.TestCase):
                 if a > 200 and r > 240 and g > 240 and b > 240:
                     white += 1
         self.assertEqual(white, 0)
+        styles = cc.title_styles(["凉快就能", "破三"], (*cc.FOCAL_RGB, 255))
+        plain = cc.layout_title(["凉快就能", "破三"], cc.DEFAULT_FONT, 140, styles, sticker=False)
+        stroked = cc.layout_title(["凉快就能", "破三"], cc.DEFAULT_FONT, 140, styles, sticker=True)
+        self.assertLess(plain.block_w, stroked.block_w)
 
     def test_preview_thumb_builds_feed_sheet(self) -> None:
         import preview_thumb as pt

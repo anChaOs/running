@@ -43,7 +43,8 @@ def render_thumb_tile(
     show_guides: bool = True,
 ) -> Image.Image:
     """把单张封面缩到手机信息流宽度并叠加平台 UI 遮挡模拟。"""
-    src = Image.open(path).convert("RGBA")
+    with Image.open(path) as raw_img:
+        src = raw_img.convert("RGBA")
     orig_w, orig_h = src.size
     thumb_h = max(1, int(round(orig_h * thumb_w / orig_w)))
     thumb = src.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)

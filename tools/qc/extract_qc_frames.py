@@ -41,7 +41,7 @@ import txt_to_ass  # noqa: E402
 DEFAULT_FONT = TOOLS_DIR / "hud/fonts/SourceHanSansSC-Heavy.otf"
 TILE_W = 960
 TILE_H = 540
-BANNER_H = 44
+BANNER_H = 54
 SHEET_PAD = 16
 
 
@@ -123,25 +123,32 @@ def plan_qc_shots(
             )
         )
 
-    # 2. 像素最宽字幕 Top N（优先取落在 HUD 跑中段的最宽行）
+    # 2. 像素最宽字幕 Top N（按相对本段安全宽的超出量排序，既抓 HUD 段擦线，也不漏无 HUD 段出画）
     if cues:
-        scored: list[tuple[int, float, float, sc.Cue]] = []
+        scored: list[tuple[float, float, int, float, sc.Cue]] = []
         for c in cues:
             mid = clamp((c.start + c.end) / 2.0)
-            w_px = txt_to_ass.line_width_px(c.text)
+            w_px = txt_to_ass.max_line_width_px(c.text)
             in_hud = 1 if _in_ranges(mid, hud_iv) else 0
-            scored.append((in_hud, w_px, mid, c))
+            avail = txt_to_ass.safe_width_px(hud_safe=bool(in_hud))
+            excess = w_px - avail
+            scored.append((excess, w_px, in_hud, mid, c))
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        picked_subs: list[tuple[int, float, float, sc.Cue]] = []
+        picked_subs: list[tuple[float, float, int, float, sc.Cue]] = []
         for item in scored:
             if len(picked_subs) >= max_wide_subs:
                 break
-            if any(abs(item[2] - prev[2]) < 2.0 for prev in picked_subs):
+            if any(abs(item[3] - prev[3]) < 2.0 for prev in picked_subs):
                 continue
             picked_subs.append(item)
-        for idx, (in_hud, w_px, mid, c) in enumerate(picked_subs, 1):
+        for idx, (_excess, w_px, in_hud, mid, c) in enumerate(picked_subs, 1):
             ov = txt_to_ass.overflow_kind(c.text)
-            risk = "出画风险" if ov == "frame" else ("撞HUD风险" if ov == "hud" else "安全宽")
+            if ov == "frame":
+                risk = "出画风险"
+            elif ov == "hud" and in_hud:
+                risk = "撞HUD风险"
+            else:
+                risk = "安全宽"
             zone = "HUD段" if in_hud else "无HUD段"
             preview_txt = c.text if len(c.text) <= 18 else c.text[:17] + "…"
             shots.append(
@@ -157,7 +164,7 @@ def plan_qc_shots(
     # 3. wind 甩镜接缝中点
     wind_tr = [tr for tr in (table.get("transitions") or []) if tr.get("type") == "wind"]
     for idx, tr in enumerate(_evenly_pick(wind_tr, max_seams), 1):
-        t = clamp(float(tr["program_time_s"]))
+        t = clamp(float(tr["at_program_s"]))
         dur_s = float(tr.get("duration_s", edl.WIND_S))
         shots.append(
             QCShot(
@@ -175,7 +182,7 @@ def plan_qc_shots(
         start = float(ov["program_start_s"])
         end = float(ov["program_end_s"])
         fade_in = float(ov.get("fade_in") or 0.0)
-        steady_offset = min(fade_in + 1.2, max(0.1, (end - start) * 0.5))
+        steady_offset = min(fade_in + 1.2, max(0.0, (end - start) * 0.5))
         t = clamp(start + steady_offset)
         asset_name = Path(str(ov.get("asset", "overlay"))).name
         shots.append(
@@ -189,7 +196,7 @@ def plan_qc_shots(
         )
 
     # 5. 收尾 close 段代表帧
-    close_segs = [s for s in program if s.get("role") == "close"]
+    close_segs = [s for s in program if s.get("type") == "close"]
     if close_segs:
         last = close_segs[-1]
         dur = float(last["src_end_s"]) - float(last["src_start_s"])
@@ -246,6 +253,8 @@ def extract_frames(video: Path, shots: list[QCShot], out_dir: Path) -> list[tupl
             ],
             check=True,
         )
+        if not dst.is_file():
+            raise RuntimeError(f"ffmpeg did not output frame for {shot.tag} at {shot.time_s:.3f}s")
         extracted.append((shot, dst))
     return extracted
 
@@ -266,7 +275,6 @@ def build_contact_sheet(
     sheet_w = SHEET_PAD + n_cols * (tile_w + SHEET_PAD)
     sheet_h = SHEET_PAD + n_rows * (cell_h + SHEET_PAD)
     sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 20, 24))
-    draw = ImageDraw.Draw(sheet)
     f_title = _load_font(18)
     f_sub = _load_font(14)
 
@@ -274,12 +282,15 @@ def build_contact_sheet(
         r, c = divmod(idx, n_cols)
         x = SHEET_PAD + c * (tile_w + SHEET_PAD)
         y = SHEET_PAD + r * (cell_h + SHEET_PAD)
-        draw.rectangle([x, y, x + tile_w, y + BANNER_H], fill=(34, 38, 46))
+        tile = Image.new("RGB", (tile_w, cell_h), (34, 38, 46))
+        td = ImageDraw.Draw(tile)
         head = f"#{idx + 1:02d} [{sc.fmt_clock(shot.time_s)}] {shot.title}"
-        draw.text((x + 12, y + 6), head, font=f_title, fill=(246, 239, 228))
-        draw.text((x + 12, y + 25), shot.detail, font=f_sub, fill=(210, 194, 174))
-        frame = Image.open(img_path).convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
-        sheet.paste(frame, (x, y + BANNER_H))
+        td.text((12, 6), head, font=f_title, fill=(246, 239, 228))
+        td.text((12, 30), shot.detail, font=f_sub, fill=(210, 194, 174))
+        with Image.open(img_path) as raw_frame:
+            frame = raw_frame.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        tile.paste(frame, (0, BANNER_H))
+        sheet.paste(tile, (x, y))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path, quality=90)

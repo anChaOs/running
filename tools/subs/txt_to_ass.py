@@ -20,6 +20,15 @@ from export_spec import FINAL_SPEC  # noqa: E402
 from txt_to_subs import parse_txt  # noqa: E402
 
 
+# Style 行里的左右边距与左列 HUD 安全边界（默认 HUD 左列 x=40..290，底鞋栏 y=910..966，
+# 与底居中字幕 y≈900..980 同带；居中字幕须留出 HUD 右缘 + 20px 呼吸距，避免压住跑鞋栏）。
+MARGIN_L = 80
+MARGIN_R = 80
+HUD_RIGHT_EDGE = 290
+HUD_SAFE_GAP = 20
+HUD_SAFE_X = HUD_RIGHT_EDGE + HUD_SAFE_GAP  # 310px
+
+
 # 字幕坐标和字面从统一成片规格读取，切到 4K 时只改 export-spec.json。
 def _header() -> str:
     spec = FINAL_SPEC
@@ -32,7 +41,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Source Han Sans SC Heavy,{spec.subtitle.font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,{spec.subtitle.spacing},0,1,3,0,2,80,80,{spec.subtitle.margin_v},1
+Style: Default,Source Han Sans SC Heavy,{spec.subtitle.font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,{spec.subtitle.spacing},0,1,3,0,2,{MARGIN_L},{MARGIN_R},{spec.subtitle.margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -40,14 +49,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 HEADER = _header()
-
-# Style 行里的左右边距与左列 HUD 安全边界（默认 HUD 左列 x=40..290，底鞋栏 y=910..966，
-# 与底居中字幕 y≈900..980 同带；居中字幕须留出 HUD 右缘 + 20px 呼吸距，避免压住跑鞋栏）。
-MARGIN_L = 80
-MARGIN_R = 80
-HUD_RIGHT_EDGE = 290
-HUD_SAFE_GAP = 20
-HUD_SAFE_X = HUD_RIGHT_EDGE + HUD_SAFE_GAP  # 310px
 
 
 def glyph_em(ch: str) -> float:
@@ -79,14 +80,21 @@ def safe_width_px(*, hud_safe: bool = True) -> int:
     return width - MARGIN_L - MARGIN_R
 
 
+def max_line_width_px(text: str, font_size: int | None = None, spacing: int | None = None) -> float:
+    """按 \\N / \\n 拆行后取最长一行的估算像素宽，与 overflow_kind 口径一致。"""
+    parts = [p for p in text.replace("\\N", "\n").split("\n") if p]
+    if not parts:
+        return 0.0
+    return max(line_width_px(part, font_size=font_size, spacing=spacing) for part in parts)
+
+
 def overflow_kind(text: str) -> str | None:
     """返回单行宽度风险级别：'frame'（顶出左右安全边 >1760px）/ 'hud'（居中会撞左列 HUD >1300px）/ None。"""
     frame_avail = safe_width_px(hud_safe=False)
     hud_avail = safe_width_px(hud_safe=True)
-    parts = [p for p in text.replace("\\N", "\n").split("\n") if p]
-    if not parts:
+    max_w = max_line_width_px(text)
+    if max_w <= 0.0:
         return None
-    max_w = max(line_width_px(part) for part in parts)
     if max_w > frame_avail:
         return "frame"
     if max_w > hud_avail:

@@ -630,9 +630,9 @@ def check_split_hygiene(
             extra = "；会顶出画面" if ov == "frame" else ("；跑中段会撞左列HUD" if ov == "hud" else "")
             rows.append({"kind": "偏长行", "i": i + 1, "start": c.start, "text": c.text, "detail": f"{n} 字（建议 ≤{max_chars}{extra}）"})
         elif ov == "frame":
-            rows.append({"kind": "出画", "i": i + 1, "start": c.start, "text": c.text, "detail": f"估算宽 {int(round(txt_to_ass.line_width_px(c.text)))}px > 1760px"})
+            rows.append({"kind": "出画", "i": i + 1, "start": c.start, "text": c.text, "detail": f"估算宽 {int(round(txt_to_ass.max_line_width_px(c.text)))}px > 1760px"})
         elif ov == "hud":
-            rows.append({"kind": "撞HUD", "i": i + 1, "start": c.start, "text": c.text, "detail": f"估算宽 {int(round(txt_to_ass.line_width_px(c.text)))}px > 1300px，跑中段易贴左列HUD"})
+            rows.append({"kind": "撞HUD", "i": i + 1, "start": c.start, "text": c.text, "detail": f"估算宽 {int(round(txt_to_ass.max_line_width_px(c.text)))}px > 1300px，跑中段易贴左列HUD"})
         if i + 1 < len(edited_cues):
             nx = edited_cues[i + 1]
             if sc.ends_with_number(c.text) and sc.starts_with_unit_tail(nx.text):
