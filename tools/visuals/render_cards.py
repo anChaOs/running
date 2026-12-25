@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
-"""破三实验室「暖墨沙」动效信息卡片统一渲染与入表工具。
+"""破三实验室「暖墨沙」多模板动效信息卡片渲染与入表工具。
 
-声明式渲染与左列 HUD 统一视觉语言的透明信息卡片：
-  - 复刻左列 HUD 的暖墨沙色板（#4D311E / #704E34 / #F6EFE4 / #E8C9A4）与 Source Han Sans SC Heavy
-  - 强制安全区检查：避开左列 HUD（x >= 320）、左上地图（x >= 420 或 y >= 420）、顶轨（y >= 130）与底部字幕带（bottom <= 890）
-  - 默认配合 hold_last 入表模式：只渲 ~1.1s 入场滑入与逐行展开透明 .mov（qtrle），
-    导出时自动末帧定格至整段停留时长并做 alpha 淡出
-  - 自动生成静态 PNG 与 2 列预览拼图（preview/cards-preview.jpg），供 Agent read_file 自检
-  - 支持 --register 一键把所有卡片写入 logs/program.json（带 hold_last + fade_out + expect_duration）
+支持 4 套统一暖墨沙视觉语言的声明式模板（每张卡用 template 切换，默认 list）：
+  - list     : 渐进知识拆解卡（rows[] 主标题+副标题逐行展开）
+  - compare  : 双列对比卡（left / right 两栏对比，如吃胶 vs 不吃胶、肌糖原 vs 血糖）
+  - callout  : 数据结论强调条（大字反常数字 metric + unit + 结论 headline + 可选来源 note）
+  - interval : 间歇课表三态进度卡（steps[] + active_idx 自动呈现已完成/当前高亮/未开始三态与目标配速）
 
-JSON 规格示例（<media-dir>/overlays/cards.json）：
-  {
-    "total_categories": 4,
-    "card_x": 1080,
-    "card_y": 330,
-    "card_w": 540,
-    "cards": [
-      {
-        "stem": "lsd-01-benefits",
-        "cat_idx": 1,
-        "title": "01 吃胶三大好处",
-        "accent": [232, 196, 142],
-        "rows": [
-          {"title": "稳住后程跑姿", "sub": "过 90 分钟补糖，心率不飘动作不散"}
-        ],
-        "start_s": 156.0,
-        "end_s": 190.0
-      }
-    ]
-  }
+内置安全区硬校验（避开左列 HUD、左上地图、顶轨与底部字幕）、文本超宽提醒、
+静态预览拼图（preview/cards-preview.jpg）与短入场透明 .mov（qtrle + hold_last + --register）。
+
+JSON 规格速查（<media-dir>/overlays/cards.json，顶层可写 total_categories / card_x / card_y / card_w）：
+  公共字段：stem, template("list"|"compare"|"callout"|"interval"), start_s, end_s, badge?, accent?, card_x?, card_y?, card_w?
+  - list     : title, cat_idx?, rows: [{title, sub?}]
+  - compare  : title, left: {label, accent?, points: [str|{title, sub?}]}, right: {...}
+  - callout  : metric, unit?, headline, note?
+  - interval : title, subtitle?, active_idx?, steps: [{label, target?, detail?, state?("done"|"active"|"todo")}]
 """
 
 from __future__ import annotations
@@ -54,7 +41,6 @@ H = FINAL_SPEC.timeline.height
 FPS = FINAL_SPEC.timeline.fps
 FONT_PATH = TOOLS_DIR / "hud/fonts/SourceHanSansSC-Heavy.otf"
 
-# 安全区边界（1920x1080）：避开左列面板 (x=40..290)、左上地图 (x=40..400, y=40..400)、顶轨 (y=40..117)、底部字幕带 (y>=900)
 SAFE_MIN_X = 320
 MAP_SAFE_MAX_X = 420
 MAP_SAFE_MAX_Y = 420
@@ -62,27 +48,41 @@ SAFE_MAX_X = 1880
 SAFE_MIN_Y = 130
 SAFE_MAX_BOTTOM = 890
 
-# 默认中右落位（避开左列 HUD、底部字幕和右上平台水印）
 DEFAULT_CARD_W = 540
 DEFAULT_CARD_X = 1080
 DEFAULT_CARD_Y = 330
 CARD_R = 26
 
-# 暖墨沙色板（与 HUD 模板一致）
+TEMPLATE_DEFAULTS: dict[str, tuple[int, int, int]] = {
+    "list": (1080, 330, 540),
+    "compare": (1040, 300, 640),
+    "callout": (1080, 360, 560),
+    "interval": (1080, 250, 540),
+}
+SUPPORTED_TEMPLATES = frozenset(TEMPLATE_DEFAULTS)
+
 PANEL_BG = (77, 49, 30)       # #4D311E
 PILL_BG = (112, 78, 52)       # #704E34
 ROW_BG = (93, 62, 39)
+ROW_ACTIVE_BG = (122, 84, 52)
+TRACK_TODO_BG = (58, 36, 22)
 SAND_LIGHT = (246, 239, 228)  # #F6EFE4
 SAND_MID = (232, 201, 164)    # #E8C9A4
+SAND_DIM = (182, 154, 126)
 WHITE = (255, 255, 255)
 DEFAULT_ACCENT = (232, 196, 142)
+COMPARE_LEFT_ACCENT = (154, 214, 152)
+COMPARE_RIGHT_ACCENT = (240, 156, 124)
+DONE_ACCENT = (164, 212, 160)
 
 HEADER_H = 112
 ROW_H = 70
 ROW_GAP = 12
 BOTTOM_PAD = 24
+INTERVAL_MAX_VISIBLE = 6
 
 _FONT_CACHE: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+_PROBE_DRAW = ImageDraw.Draw(Image.new("RGBA", (16, 16)))
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -112,6 +112,124 @@ def rgba(rgb: tuple[int, int, int], alpha_float: float) -> tuple[int, int, int, 
     return (rgb[0], rgb[1], rgb[2], max(0, min(255, int(round(alpha_float * 255)))))
 
 
+def _rgb(raw: object, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        return (int(raw[0]), int(raw[1]), int(raw[2]))
+    return fallback
+
+
+def _text_w(text: str, size: int) -> int:
+    if not text:
+        return 0
+    bb = _PROBE_DRAW.textbbox((0, 0), text, font=get_font(size))
+    return int(bb[2] - bb[0])
+
+
+def _wrap_lines(text: str, size: int, max_w: int, max_lines: int = 3) -> list[str]:
+    """按像素宽折行，适配中英混排，超出 max_lines 时末行省略号截断。"""
+    s = str(text or "").strip()
+    if not s:
+        return []
+    lines: list[str] = []
+    cur = ""
+    for ch in s:
+        if ch == "\n":
+            lines.append(cur)
+            cur = ""
+            continue
+        cand = cur + ch
+        if cur and _text_w(cand, size) > max_w:
+            lines.append(cur)
+            cur = ch.lstrip()
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    if len(lines) <= max_lines:
+        return lines
+    trimmed = lines[:max_lines]
+    last = trimmed[-1]
+    while last and _text_w(last + "…", size) > max_w:
+        last = last[:-1]
+    trimmed[-1] = (last + "…") if last else "…"
+    return trimmed
+
+
+def card_template(card_spec: dict) -> str:
+    tpl = str(card_spec.get("template") or "list").strip().lower()
+    if tpl not in SUPPORTED_TEMPLATES:
+        raise ValueError(f"unsupported card template: {tpl!r} (expected one of {sorted(SUPPORTED_TEMPLATES)})")
+    return tpl
+
+
+def resolve_card_box(
+    card_spec: dict,
+    *,
+    top_x: int | None = None,
+    top_y: int | None = None,
+    top_w: int | None = None,
+) -> tuple[int, int, int]:
+    tpl = card_template(card_spec)
+    dx, dy, dw = TEMPLATE_DEFAULTS[tpl]
+    cx = int(card_spec["card_x"]) if card_spec.get("card_x") is not None else (dx if top_x is None else int(top_x))
+    cy = int(card_spec["card_y"]) if card_spec.get("card_y") is not None else (dy if top_y is None else int(top_y))
+    cw = int(card_spec["card_w"]) if card_spec.get("card_w") is not None else (dw if top_w is None else int(top_w))
+    return cx, cy, cw
+
+
+def _normalize_compare_points(raw_points: object) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in list(raw_points or []):
+        if isinstance(item, dict):
+            out.append({"title": str(item.get("title") or ""), "sub": str(item.get("sub") or "")})
+        else:
+            out.append({"title": str(item), "sub": ""})
+    return out
+
+
+def _normalize_interval_steps(card_spec: dict) -> list[dict[str, str]]:
+    raw_steps = list(card_spec.get("steps") or [])
+    active_idx = card_spec.get("active_idx")
+    out: list[dict[str, str]] = []
+    for idx, step in enumerate(raw_steps):
+        if isinstance(step, dict):
+            state = str(step.get("state") or "").strip().lower()
+            label = str(step.get("label") or f"第{idx + 1}组")
+            target = str(step.get("target") or "")
+            detail = str(step.get("detail") or "")
+        else:
+            state = ""
+            label = str(step)
+            target = ""
+            detail = ""
+        if state not in {"done", "active", "todo"}:
+            if active_idx is None:
+                state = "todo"
+            elif idx < int(active_idx):
+                state = "done"
+            elif idx == int(active_idx):
+                state = "active"
+            else:
+                state = "todo"
+        out.append({"label": label, "target": target, "detail": detail, "state": state})
+    return out
+
+
+def _visible_interval_indices(steps: list[dict[str, str]]) -> list[int]:
+    n = len(steps)
+    if n <= INTERVAL_MAX_VISIBLE:
+        return list(range(n))
+    active = next((i for i, s in enumerate(steps) if s["state"] == "active"), None)
+    if active is None:
+        done_count = sum(1 for s in steps if s["state"] == "done")
+        center = min(n - 1, max(0, done_count - 1))
+    else:
+        center = active
+    half = INTERVAL_MAX_VISIBLE // 2
+    start = max(0, min(n - INTERVAL_MAX_VISIBLE, center - half + 1))
+    return list(range(start, start + INTERVAL_MAX_VISIBLE))
+
+
 def card_height(row_count: int, reveal_p: float = 1.0) -> int:
     if row_count <= 0:
         return HEADER_H + BOTTOM_PAD
@@ -120,10 +238,64 @@ def card_height(row_count: int, reveal_p: float = 1.0) -> int:
     return HEADER_H + prev * (ROW_H + ROW_GAP) - (ROW_GAP if prev > 0 else 0) + current_alloc + BOTTOM_PAD
 
 
-def validate_safe_zone(card_x: int, card_y: int, card_w: int, row_count: int) -> list[str]:
-    """校验卡片是否落在 HUD / 顶轨 / 底部字幕安全区内，返回问题列表。"""
+def _compare_col_height(points: list[dict[str, str]], col_inner_w: int) -> int:
+    h = 56  # col accent bar + label + divider
+    for pt in points:
+        title_lines = _wrap_lines(pt["title"], 16, col_inner_w - 22, max_lines=2) or [""]
+        h += len(title_lines) * 23
+        if pt["sub"]:
+            sub_lines = _wrap_lines(pt["sub"], 13, col_inner_w - 22, max_lines=2)
+            h += len(sub_lines) * 18 + 2
+        h += 12
+    return max(96, h + 18)
+
+
+def card_spec_height(card_spec: dict, card_w: int = DEFAULT_CARD_W, reveal_p: float = 1.0) -> int:
+    tpl = card_template(card_spec)
+    if tpl == "list":
+        return card_height(len(card_spec.get("rows") or []), reveal_p=reveal_p)
+    if tpl == "compare":
+        left = _normalize_compare_points((card_spec.get("left") or {}).get("points"))
+        right = _normalize_compare_points((card_spec.get("right") or {}).get("points"))
+        col_w = (card_w - 52 - 16) // 2
+        col_h = max(_compare_col_height(left, col_w - 28), _compare_col_height(right, col_w - 28))
+        return 102 + col_h + BOTTOM_PAD
+    if tpl == "callout":
+        headline_lines = _wrap_lines(str(card_spec.get("headline") or ""), 22, card_w - 76, max_lines=3)
+        note_lines = _wrap_lines(str(card_spec.get("note") or ""), 14, card_w - 76, max_lines=2)
+        h = 108  # metric row + divider
+        if headline_lines:
+            h += len(headline_lines) * 32 + 12
+        if note_lines:
+            h += len(note_lines) * 21 + 8
+        return h + BOTTOM_PAD
+    # interval
+    steps = _normalize_interval_steps(card_spec)
+    vis = _visible_interval_indices(steps)
+    subtitle = str(card_spec.get("subtitle") or "")
+    header_h = 106 if subtitle else 86
+    bar_h = (54 if len(steps) <= 6 else 30) if steps else 0
+    rows_h = 0
+    for idx in vis:
+        st = steps[idx]
+        is_active_detail = st["state"] == "active" and bool(st["detail"])
+        rows_h += (66 if is_active_detail else 44) + 8
+    if len(vis) < len(steps):
+        rows_h += 24
+    return header_h + bar_h + rows_h + BOTTOM_PAD
+
+
+def validate_safe_zone(
+    card_x: int,
+    card_y: int,
+    card_w: int,
+    row_count: int = 0,
+    *,
+    height: int | None = None,
+) -> list[str]:
+    """校验卡片是否落在 HUD / 地图 / 顶轨 / 底部字幕安全区内，返回问题列表。"""
     problems: list[str] = []
-    h = card_height(row_count, reveal_p=1.0)
+    h = card_height(row_count, reveal_p=1.0) if height is None else int(height)
     if card_x < SAFE_MIN_X:
         problems.append(f"card_x={card_x} < {SAFE_MIN_X}（会侵入左列 HUD 区）")
     if card_x < MAP_SAFE_MAX_X and card_y < MAP_SAFE_MAX_Y:
@@ -133,8 +305,44 @@ def validate_safe_zone(card_x: int, card_y: int, card_w: int, row_count: int) ->
     if card_y < SAFE_MIN_Y:
         problems.append(f"card_y={card_y} < {SAFE_MIN_Y}（会压到顶部进度条）")
     if card_y + h > SAFE_MAX_BOTTOM:
-        problems.append(f"card bottom={card_y + h} > {SAFE_MAX_BOTTOM}（会压到底部字幕带，请减少行数或上移 card_y）")
+        problems.append(f"card bottom={card_y + h} > {SAFE_MAX_BOTTOM}（会压到底部字幕带，请减少内容或上移 card_y）")
     return problems
+
+
+def validate_card_safe_zone(card_spec: dict, card_x: int, card_y: int, card_w: int) -> list[str]:
+    tpl = card_template(card_spec)
+    min_w = 420 if tpl == "compare" else 320
+    problems: list[str] = []
+    if card_w < min_w:
+        problems.append(f"card_w={card_w} < {min_w}（{tpl} 模板过窄会导致排版挤压）")
+    h = card_spec_height(card_spec, card_w=max(card_w, min_w), reveal_p=1.0)
+    problems.extend(validate_safe_zone(card_x, card_y, card_w, height=h))
+    return problems
+
+
+def _draw_badge(
+    d: ImageDraw.ImageDraw,
+    badge_text: str,
+    right_x: int,
+    top_y: int,
+    scale: int,
+    alpha: float,
+) -> int:
+    if not badge_text:
+        return 0
+    f_badge = get_font(15 * scale)
+    bb = d.textbbox((0, 0), badge_text, font=f_badge)
+    bw = (bb[2] - bb[0]) + 24 * scale
+    bh = 30 * scale
+    bx1 = right_x - bw
+    d.rounded_rectangle([bx1, top_y, right_x, top_y + bh], radius=15 * scale, fill=rgba(PILL_BG, 0.96 * alpha))
+    d.text(
+        (bx1 + (bw - (bb[2] - bb[0])) / 2 - bb[0], top_y + (bh - (bb[3] - bb[1])) / 2 - bb[1]),
+        badge_text,
+        font=f_badge,
+        fill=rgba(SAND_LIGHT, alpha),
+    )
+    return int(bw)
 
 
 def _check_card_text_fit(
@@ -145,30 +353,61 @@ def _check_card_text_fit(
 ) -> list[str]:
     """检测标题与行文是否超出卡片可用宽度，返回提醒列表。"""
     warnings: list[str] = []
-    probe = ImageDraw.Draw(Image.new("RGBA", (16, 16)))
+    tpl = card_template(card_spec)
     stem = str(card_spec.get("stem") or "card")
     badge_text = str(card_spec.get("badge") or "")
-    if not badge_text and card_spec.get("cat_idx") is not None and total_categories:
+    if tpl == "list" and not badge_text and card_spec.get("cat_idx") is not None and total_categories:
         badge_text = f"{card_spec['cat_idx']} / {total_categories}"
-    badge_w = 0
-    if badge_text:
-        bb = probe.textbbox((0, 0), badge_text, font=get_font(15))
-        badge_w = (bb[2] - bb[0]) + 24 + 12
+    elif tpl == "interval" and not badge_text:
+        steps = _normalize_interval_steps(card_spec)
+        if steps:
+            done_n = sum(1 for s in steps if s["state"] == "done")
+            cur_n = next((i + 1 for i, s in enumerate(steps) if s["state"] == "active"), done_n)
+            badge_text = f"{cur_n} / {len(steps)}"
+    badge_w = (_text_w(badge_text, 15) + 36) if badge_text else 0
+
+    if tpl == "callout":
+        metric = str(card_spec.get("metric") or "")
+        unit = str(card_spec.get("unit") or "")
+        unit_w = (_text_w(unit, 15) + 34) if unit else 0
+        if _text_w(metric, 50) + unit_w > card_w - 76 - badge_w:
+            warnings.append(f"{stem}: 指标「{metric} {unit}」偏宽，可能挤近右上角标")
+        return warnings
+
+    title_size = 42 if tpl == "list" else (34 if tpl == "compare" else 32)
     title_avail = card_w - 48 - 24 - badge_w
-    tbb = probe.textbbox((0, 0), str(card_spec.get("title") or ""), font=get_font(42))
-    if (tbb[2] - tbb[0]) > title_avail:
+    if _text_w(str(card_spec.get("title") or ""), title_size) > title_avail:
         warnings.append(f"{stem}: 标题「{card_spec.get('title')}」可能撞到右上角标或右缘（建议精简标题或加宽 card_w）")
-    row_avail = card_w - 52 - 30 - 14
-    for idx, row in enumerate(card_spec.get("rows") or [], 1):
-        rt = str(row.get("title") or "")
-        rbb = probe.textbbox((0, 0), rt, font=get_font(19))
-        if (rbb[2] - rbb[0]) > row_avail:
-            warnings.append(f"{stem} 第 {idx} 行标题超宽：「{rt}」")
-        sub = str(row.get("sub") or "")
-        if sub:
-            sbb = probe.textbbox((0, 0), sub, font=get_font(13))
-            if (sbb[2] - sbb[0]) > row_avail:
+
+    if tpl == "list":
+        row_avail = card_w - 52 - 30 - 14
+        for idx, row in enumerate(card_spec.get("rows") or [], 1):
+            rt = str(row.get("title") or "")
+            if _text_w(rt, 19) > row_avail:
+                warnings.append(f"{stem} 第 {idx} 行标题超宽：「{rt}」")
+            sub = str(row.get("sub") or "")
+            if sub and _text_w(sub, 13) > row_avail:
                 warnings.append(f"{stem} 第 {idx} 行副标题超宽：「{sub}」")
+    elif tpl == "compare":
+        col_w = (card_w - 52 - 16) // 2 - 28
+        for side_key in ("left", "right"):
+            side = card_spec.get(side_key) or {}
+            lbl = str(side.get("label") or "")
+            if _text_w(lbl, 21) > col_w:
+                warnings.append(f"{stem} {side_key} 栏标题超宽：「{lbl}」")
+    elif tpl == "interval":
+        subtitle = str(card_spec.get("subtitle") or "")
+        if subtitle and _text_w(subtitle, 15) > card_w - 72:
+            warnings.append(f"{stem}: 副标题超宽：「{subtitle}」")
+        row_inner = card_w - 52 - 50 - 18
+        for idx, st in enumerate(_normalize_interval_steps(card_spec), 1):
+            is_active = st["state"] == "active"
+            lbl_w = _text_w(st["label"], 19 if is_active else 17)
+            tgt_w = _text_w(st["target"], 17 if is_active else 15) if st["target"] else 0
+            if lbl_w + tgt_w + (16 if tgt_w else 0) > row_inner:
+                warnings.append(f"{stem} 第 {idx} 组标签与配速过宽：「{st['label']} / {st['target']}」")
+            if is_active and st["detail"] and _text_w(st["detail"], 13) > row_inner:
+                warnings.append(f"{stem} 第 {idx} 组详情超宽：「{st['detail']}」")
     return warnings
 
 
@@ -201,74 +440,34 @@ def _render_row(
     return row_img
 
 
-def draw_card(
+def _draw_list_body(
+    card: Image.Image,
+    d: ImageDraw.ImageDraw,
     card_spec: dict,
     *,
-    total_categories: int | None = None,
-    card_x: int = DEFAULT_CARD_X,
-    card_y: int = DEFAULT_CARD_Y,
-    card_w: int = DEFAULT_CARD_W,
-    master_alpha: float = 1.0,
-    x_offset: float = 0.0,
-    reveal_p: float = 1.0,
-) -> Image.Image:
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    if master_alpha <= 0.001:
-        return img
-
-    rows = list(card_spec.get("rows") or [])
-    ch_1x = card_height(len(rows), reveal_p=reveal_p)
-    scale = 2
-    pad = 18
-
-    lw = (card_w + pad * 2) * scale
-    lh = (ch_1x + pad * 2) * scale
-    card = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
-    d = ImageDraw.Draw(card)
-
-    ox = pad * scale
-    oy = pad * scale
-    cw = card_w * scale
-    ch = ch_1x * scale
-    cr = CARD_R * scale
-    raw_accent = card_spec.get("accent") or DEFAULT_ACCENT
-    accent = (int(raw_accent[0]), int(raw_accent[1]), int(raw_accent[2]))
-
-    d.rounded_rectangle(
-        [ox, oy, ox + cw, oy + ch],
-        radius=cr,
-        fill=rgba(PANEL_BG, 0.90 * master_alpha),
-        outline=rgba(SAND_MID, 0.28 * master_alpha),
-        width=max(1, int(1.5 * scale)),
-    )
+    ox: int,
+    oy: int,
+    cw: int,
+    ch: int,
+    scale: int,
+    total_categories: int | None,
+    master_alpha: float,
+    reveal_p: float,
+) -> None:
+    accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
     d.rounded_rectangle(
         [ox + 26 * scale, oy + 24 * scale, ox + 36 * scale, oy + 76 * scale],
         radius=5 * scale,
         fill=rgba(accent, 0.96 * master_alpha),
     )
     d.text((ox + 48 * scale, oy + 20 * scale), str(card_spec["title"]), font=get_font(42 * scale), fill=rgba(WHITE, 0.98 * master_alpha))
-
     badge_text = str(card_spec.get("badge") or "")
     if not badge_text and card_spec.get("cat_idx") is not None and total_categories:
         badge_text = f"{card_spec['cat_idx']} / {total_categories}"
-    if badge_text:
-        f_badge = get_font(15 * scale)
-        bb = d.textbbox((0, 0), badge_text, font=f_badge)
-        bw = (bb[2] - bb[0]) + 24 * scale
-        bh = 30 * scale
-        bx2 = ox + cw - 24 * scale
-        bx1 = bx2 - bw
-        by1 = oy + 36 * scale
-        d.rounded_rectangle([bx1, by1, bx2, by1 + bh], radius=15 * scale, fill=rgba(PILL_BG, 0.96 * master_alpha))
-        d.text(
-            (bx1 + (bw - (bb[2] - bb[0])) / 2 - bb[0], by1 + (bh - (bb[3] - bb[1])) / 2 - bb[1]),
-            badge_text,
-            font=f_badge,
-            fill=rgba(SAND_LIGHT, master_alpha),
-        )
-
+    _draw_badge(d, badge_text, ox + cw - 24 * scale, oy + 36 * scale, scale, master_alpha)
     d.line([(ox + 26 * scale, oy + 96 * scale), (ox + cw - 26 * scale, oy + 96 * scale)], fill=rgba(SAND_MID, 0.20 * master_alpha), width=2)
 
+    rows = list(card_spec.get("rows") or [])
     if rows:
         cur_y = oy + HEADER_H * scale
         rw = cw - 52 * scale
@@ -287,9 +486,330 @@ def draw_card(
             cropped = row_img.crop((0, 0, rw, min(rh, vis_h)))
             card.alpha_composite(cropped, (ox + 26 * scale, cur_y + slide_y))
 
-    card_1x = card.resize((card_w + pad * 2, ch_1x + pad * 2), Image.Resampling.LANCZOS)
-    px = int(round(card_x - pad + x_offset))
-    py = int(round(card_y - pad))
+
+def _draw_compare_body(
+    card: Image.Image,
+    d: ImageDraw.ImageDraw,
+    card_spec: dict,
+    *,
+    ox: int,
+    oy: int,
+    cw: int,
+    ch: int,
+    scale: int,
+    master_alpha: float,
+    reveal_p: float,
+) -> None:
+    accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
+    d.rounded_rectangle(
+        [ox + 26 * scale, oy + 22 * scale, ox + 35 * scale, oy + 68 * scale],
+        radius=4 * scale,
+        fill=rgba(accent, 0.96 * master_alpha),
+    )
+    d.text((ox + 46 * scale, oy + 20 * scale), str(card_spec.get("title") or ""), font=get_font(34 * scale), fill=rgba(WHITE, 0.98 * master_alpha))
+    _draw_badge(d, str(card_spec.get("badge") or ""), ox + cw - 24 * scale, oy + 30 * scale, scale, master_alpha)
+    d.line([(ox + 26 * scale, oy + 86 * scale), (ox + cw - 26 * scale, oy + 86 * scale)], fill=rgba(SAND_MID, 0.20 * master_alpha), width=2)
+
+    gap = 16 * scale
+    col_w = (cw - 52 * scale - gap) // 2
+    col_y = oy + 102 * scale
+    col_h = ch - (102 + BOTTOM_PAD) * scale
+    sides = [
+        (card_spec.get("left") or {}, COMPARE_LEFT_ACCENT, ox + 26 * scale, clamp01(reveal_p * 1.25)),
+        (card_spec.get("right") or {}, COMPARE_RIGHT_ACCENT, ox + 26 * scale + col_w + gap, clamp01((reveal_p - 0.18) * 1.35)),
+    ]
+    for side, fallback_accent, sx, side_p in sides:
+        if side_p <= 0.01:
+            continue
+        sa = master_alpha * side_p
+        s_accent = _rgb(side.get("accent"), fallback_accent)
+        slide = int(round((1.0 - side_p) * 10 * scale))
+        col_img = Image.new("RGBA", (col_w, col_h), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(col_img)
+        cd.rounded_rectangle(
+            [0, 0, col_w - 1, col_h - 1],
+            radius=16 * scale,
+            fill=rgba(ROW_BG, 0.92 * sa),
+            outline=rgba(s_accent, 0.35 * sa),
+            width=2,
+        )
+        cd.rounded_rectangle([16 * scale, 12 * scale, col_w - 16 * scale, 17 * scale], radius=3 * scale, fill=rgba(s_accent, 0.95 * sa))
+        cd.text((16 * scale, 24 * scale), str(side.get("label") or ""), font=get_font(21 * scale), fill=rgba(WHITE, 0.98 * sa))
+        cd.line([(16 * scale, 54 * scale), (col_w - 16 * scale, 54 * scale)], fill=rgba(SAND_MID, 0.18 * sa), width=2)
+
+        py = 64 * scale
+        inner_w_1x = (col_w // scale) - 28
+        for pt in _normalize_compare_points(side.get("points")):
+            cd.ellipse([16 * scale, py + 7 * scale, 24 * scale, py + 15 * scale], fill=rgba(s_accent, 0.92 * sa))
+            for line in (_wrap_lines(pt["title"], 16, inner_w_1x - 22, max_lines=2) or [""]):
+                cd.text((32 * scale, py), line, font=get_font(16 * scale), fill=rgba(SAND_LIGHT, 0.96 * sa))
+                py += 23 * scale
+            if pt["sub"]:
+                py += 2 * scale
+                for sline in _wrap_lines(pt["sub"], 13, inner_w_1x - 22, max_lines=2):
+                    cd.text((32 * scale, py), sline, font=get_font(13 * scale), fill=rgba(SAND_MID, 0.86 * sa))
+                    py += 18 * scale
+            py += 12 * scale
+        card.alpha_composite(col_img, (sx, col_y + slide))
+
+
+def _draw_callout_body(
+    _card: Image.Image,
+    d: ImageDraw.ImageDraw,
+    card_spec: dict,
+    *,
+    ox: int,
+    oy: int,
+    cw: int,
+    ch: int,
+    scale: int,
+    master_alpha: float,
+    reveal_p: float,
+) -> None:
+    accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
+    d.rounded_rectangle(
+        [ox + 22 * scale, oy + 22 * scale, ox + 32 * scale, oy + ch - 22 * scale],
+        radius=5 * scale,
+        fill=rgba(accent, 0.96 * master_alpha),
+    )
+    metric = str(card_spec.get("metric") or "")
+    f_metric = get_font(50 * scale)
+    d.text((ox + 48 * scale, oy + 16 * scale), metric, font=f_metric, fill=rgba(accent, 0.98 * master_alpha))
+    mbb = d.textbbox((0, 0), metric, font=f_metric)
+    mw = mbb[2] - mbb[0]
+
+    unit = str(card_spec.get("unit") or "")
+    if unit:
+        f_unit = get_font(15 * scale)
+        ubb = d.textbbox((0, 0), unit, font=f_unit)
+        uw = (ubb[2] - ubb[0]) + 22 * scale
+        uh = 30 * scale
+        ux1 = ox + 48 * scale + mw + 14 * scale
+        uy1 = oy + 40 * scale
+        d.rounded_rectangle([ux1, uy1, ux1 + uw, uy1 + uh], radius=15 * scale, fill=rgba(PILL_BG, 0.95 * master_alpha))
+        d.text(
+            (ux1 + (uw - (ubb[2] - ubb[0])) / 2 - ubb[0], uy1 + (uh - (ubb[3] - ubb[1])) / 2 - ubb[1]),
+            unit,
+            font=f_unit,
+            fill=rgba(SAND_LIGHT, master_alpha),
+        )
+
+    _draw_badge(d, str(card_spec.get("badge") or ""), ox + cw - 24 * scale, oy + 40 * scale, scale, master_alpha)
+    d.line([(ox + 48 * scale, oy + 92 * scale), (ox + cw - 26 * scale, oy + 92 * scale)], fill=rgba(SAND_MID, 0.22 * master_alpha), width=2)
+
+    body_a = master_alpha * clamp01(reveal_p * 1.25)
+    if body_a <= 0.01:
+        return
+    slide = int(round((1.0 - reveal_p) * 10 * scale))
+    cur_y = oy + 108 * scale + slide
+    max_w_1x = (cw // scale) - 76
+    for line in _wrap_lines(str(card_spec.get("headline") or ""), 22, max_w_1x, max_lines=3):
+        d.text((ox + 48 * scale, cur_y), line, font=get_font(22 * scale), fill=rgba(WHITE, 0.97 * body_a))
+        cur_y += 32 * scale
+    note_lines = _wrap_lines(str(card_spec.get("note") or ""), 14, max_w_1x, max_lines=2)
+    if note_lines:
+        cur_y += 8 * scale
+        for nline in note_lines:
+            d.text((ox + 48 * scale, cur_y), nline, font=get_font(14 * scale), fill=rgba(SAND_MID, 0.85 * body_a))
+            cur_y += 21 * scale
+
+
+def _draw_interval_body(
+    _card: Image.Image,
+    d: ImageDraw.ImageDraw,
+    card_spec: dict,
+    *,
+    ox: int,
+    oy: int,
+    cw: int,
+    ch: int,
+    scale: int,
+    master_alpha: float,
+    reveal_p: float,
+) -> None:
+    accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
+    steps = _normalize_interval_steps(card_spec)
+    subtitle = str(card_spec.get("subtitle") or "")
+    header_h = 106 if subtitle else 86
+
+    d.rounded_rectangle(
+        [ox + 26 * scale, oy + 22 * scale, ox + 35 * scale, oy + (72 if subtitle else 62) * scale],
+        radius=4 * scale,
+        fill=rgba(accent, 0.96 * master_alpha),
+    )
+    d.text((ox + 46 * scale, oy + 18 * scale), str(card_spec.get("title") or "间歇课表"), font=get_font(32 * scale), fill=rgba(WHITE, 0.98 * master_alpha))
+    if subtitle:
+        d.text((ox + 46 * scale, oy + 62 * scale), subtitle, font=get_font(15 * scale), fill=rgba(SAND_MID, 0.90 * master_alpha))
+
+    badge_text = str(card_spec.get("badge") or "")
+    if not badge_text and steps:
+        done_n = sum(1 for s in steps if s["state"] == "done")
+        cur_n = next((i + 1 for i, s in enumerate(steps) if s["state"] == "active"), done_n)
+        badge_text = f"{cur_n} / {len(steps)}"
+    _draw_badge(d, badge_text, ox + cw - 24 * scale, oy + 28 * scale, scale, master_alpha)
+    d.line(
+        [(ox + 26 * scale, oy + (header_h - 10) * scale), (ox + cw - 26 * scale, oy + (header_h - 10) * scale)],
+        fill=rgba(SAND_MID, 0.20 * master_alpha),
+        width=2,
+    )
+
+    cur_y = oy + header_h * scale
+    if steps:
+        # 横向分段三态进度条（按比例切分，任意组数不越界）
+        bar_x0 = ox + 26 * scale
+        bar_total_w = cw - 52 * scale
+        n = len(steps)
+        seg_gap = 6 * scale if n <= 12 else (3 * scale if n <= 24 else 0)
+        bar_h = 18 * scale
+        show_seg_labels = n <= 6
+        for i, st in enumerate(steps):
+            sx1 = bar_x0 + int(round(i * bar_total_w / n))
+            raw_x2 = bar_x0 + int(round((i + 1) * bar_total_w / n))
+            sx2 = raw_x2 if i == n - 1 else max(sx1 + 1, raw_x2 - seg_gap)
+            state = st["state"]
+            if state == "done":
+                fill_c = rgba(DONE_ACCENT, 0.88 * master_alpha)
+                out_c = None
+            elif state == "active":
+                fill_c = rgba(accent, 0.98 * master_alpha)
+                out_c = rgba(WHITE, 0.92 * master_alpha)
+            else:
+                fill_c = rgba(TRACK_TODO_BG, 0.85 * master_alpha)
+                out_c = rgba(SAND_MID, 0.22 * master_alpha)
+            rad = min(7 * scale, max(0, (sx2 - sx1) // 2))
+            d.rounded_rectangle([sx1, cur_y, sx2, cur_y + bar_h], radius=rad, fill=fill_c, outline=out_c, width=2 if out_c else 0)
+            if show_seg_labels:
+                lbl = st["label"][:6]
+                fl = get_font(12 * scale)
+                lbb = d.textbbox((0, 0), lbl, font=fl)
+                lw = lbb[2] - lbb[0]
+                lcol = WHITE if state == "active" else (SAND_LIGHT if state == "done" else SAND_DIM)
+                d.text((sx1 + (sx2 - sx1 - lw) / 2 - lbb[0], cur_y + bar_h + 6 * scale), lbl, font=fl, fill=rgba(lcol, 0.92 * master_alpha))
+        cur_y += (54 if show_seg_labels else 30) * scale
+
+    vis = _visible_interval_indices(steps)
+    row_a = master_alpha * clamp01(reveal_p * 1.25)
+    if row_a <= 0.01:
+        return
+    slide = int(round((1.0 - reveal_p) * 6 * scale))
+    cur_y += slide
+    rw = cw - 52 * scale
+    rx = ox + 26 * scale
+    for idx in vis:
+        st = steps[idx]
+        state = st["state"]
+        is_active = state == "active"
+        is_done = state == "done"
+        has_detail = is_active and bool(st["detail"])
+        rh = (66 if has_detail else 44) * scale
+        ry = cur_y
+
+        bg = ROW_ACTIVE_BG if is_active else (ROW_BG if is_done else TRACK_TODO_BG)
+        bg_a = 0.96 if is_active else (0.78 if is_done else 0.68)
+        outline = rgba(accent, 0.88 * row_a) if is_active else rgba(SAND_MID, (0.20 if is_done else 0.14) * row_a)
+        d.rounded_rectangle([rx, ry, rx + rw, ry + rh], radius=12 * scale, fill=rgba(bg, bg_a * row_a), outline=outline, width=3 if is_active else 2)
+
+        if is_active:
+            d.rounded_rectangle([rx + 10 * scale, ry + 10 * scale, rx + 15 * scale, ry + rh - 10 * scale], radius=3 * scale, fill=rgba(accent, 0.98 * row_a))
+            marker = "▶"
+            m_col = accent
+            t_col = WHITE
+        elif is_done:
+            marker = "✓"
+            m_col = DONE_ACCENT
+            t_col = SAND_LIGHT
+        else:
+            marker = f"{idx + 1}"
+            m_col = SAND_DIM
+            t_col = SAND_DIM
+
+        f_mark = get_font(15 * scale)
+        d.text((rx + 24 * scale, ry + (11 if has_detail else 12) * scale), marker, font=f_mark, fill=rgba(m_col, (0.98 if is_active else 0.86) * row_a))
+        f_lbl = get_font((19 if is_active else 17) * scale)
+        d.text((rx + 50 * scale, ry + (9 if has_detail else 11) * scale), st["label"], font=f_lbl, fill=rgba(t_col, (0.98 if is_active else 0.84) * row_a))
+        if st["target"]:
+            f_tgt = get_font((17 if is_active else 15) * scale)
+            tbb = d.textbbox((0, 0), st["target"], font=f_tgt)
+            tw = tbb[2] - tbb[0]
+            tgt_col = accent if is_active else (SAND_MID if is_done else SAND_DIM)
+            d.text((rx + rw - 18 * scale - tw, ry + (11 if has_detail else 12) * scale), st["target"], font=f_tgt, fill=rgba(tgt_col, (0.98 if is_active else 0.82) * row_a))
+        if has_detail:
+            d.text((rx + 50 * scale, ry + 38 * scale), st["detail"], font=get_font(13 * scale), fill=rgba(SAND_LIGHT, 0.90 * row_a))
+        cur_y += rh + 8 * scale
+
+    if len(vis) < len(steps):
+        more = f"共 {len(steps)} 组（进度条显示全部，列表聚焦当前前后段）"
+        d.text((rx + 8 * scale, cur_y + 2 * scale), more, font=get_font(12 * scale), fill=rgba(SAND_DIM, 0.85 * row_a))
+
+
+def draw_card(
+    card_spec: dict,
+    *,
+    total_categories: int | None = None,
+    card_x: int | None = None,
+    card_y: int | None = None,
+    card_w: int | None = None,
+    master_alpha: float = 1.0,
+    x_offset: float = 0.0,
+    reveal_p: float = 1.0,
+) -> Image.Image:
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    if master_alpha <= 0.001:
+        return img
+
+    tpl = card_template(card_spec)
+    cx, cy, cw_1x = resolve_card_box(card_spec, top_x=card_x, top_y=card_y, top_w=card_w)
+    ch_1x = card_spec_height(card_spec, card_w=cw_1x, reveal_p=reveal_p)
+    scale = 2
+    pad = 18
+
+    lw = (cw_1x + pad * 2) * scale
+    lh = (ch_1x + pad * 2) * scale
+    card = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(card)
+
+    ox = pad * scale
+    oy = pad * scale
+    cw = cw_1x * scale
+    ch = ch_1x * scale
+    cr = CARD_R * scale
+
+    d.rounded_rectangle(
+        [ox, oy, ox + cw, oy + ch],
+        radius=cr,
+        fill=rgba(PANEL_BG, 0.90 * master_alpha),
+        outline=rgba(SAND_MID, 0.28 * master_alpha),
+        width=max(1, int(1.5 * scale)),
+    )
+
+    if tpl == "list":
+        _draw_list_body(
+            card, d, card_spec,
+            ox=ox, oy=oy, cw=cw, ch=ch, scale=scale,
+            total_categories=total_categories, master_alpha=master_alpha, reveal_p=reveal_p,
+        )
+    elif tpl == "compare":
+        _draw_compare_body(
+            card, d, card_spec,
+            ox=ox, oy=oy, cw=cw, ch=ch, scale=scale,
+            master_alpha=master_alpha, reveal_p=reveal_p,
+        )
+    elif tpl == "callout":
+        _draw_callout_body(
+            card, d, card_spec,
+            ox=ox, oy=oy, cw=cw, ch=ch, scale=scale,
+            master_alpha=master_alpha, reveal_p=reveal_p,
+        )
+    else:
+        _draw_interval_body(
+            card, d, card_spec,
+            ox=ox, oy=oy, cw=cw, ch=ch, scale=scale,
+            master_alpha=master_alpha, reveal_p=reveal_p,
+        )
+
+    card_1x = card.resize((cw_1x + pad * 2, ch_1x + pad * 2), Image.Resampling.LANCZOS)
+    px = int(round(cx - pad + x_offset))
+    py = int(round(cy - pad))
     img.alpha_composite(card_1x, (px, py))
     return img
 
@@ -313,7 +833,7 @@ def render_entrance_mov(
     reveal_start = 0.35
     reveal_dur = 0.60
     out_dur = 0.45
-    intro_dur = max(in_dur, reveal_start + reveal_dur) + 0.15  # ~1.10s
+    intro_dur = max(in_dur, reveal_start + reveal_dur) + 0.15
 
     if full_duration:
         if card_spec.get("start_s") is None or card_spec.get("end_s") is None:
@@ -401,18 +921,16 @@ def build_preview_sheet(
     frames: list[tuple[dict, Image.Image]],
     out_path: Path,
     *,
-    card_x: int,
-    card_y: int,
-    card_w: int,
+    card_x: int | None = None,
+    card_y: int | None = None,
+    card_w: int | None = None,
 ) -> Path:
     if not frames:
         raise ValueError("no frames for preview sheet")
     crops: list[Image.Image] = []
     for spec, fr in frames:
-        cx = int(spec.get("card_x", card_x))
-        cy = int(spec.get("card_y", card_y))
-        cw = int(spec.get("card_w", card_w))
-        ch = card_height(len(spec.get("rows") or []))
+        cx, cy, cw = resolve_card_box(spec, top_x=card_x, top_y=card_y, top_w=card_w)
+        ch = card_spec_height(spec, card_w=cw, reveal_p=1.0)
         x1 = max(0, cx - 36)
         y1 = max(0, cy - 24)
         x2 = min(W, cx + cw + 36)
@@ -448,15 +966,13 @@ def render_from_spec(
         raise SystemExit(f"{spec_path} 里没有 cards 定义")
 
     total_cats = data.get("total_categories")
-    card_x = int(data.get("card_x", DEFAULT_CARD_X))
-    card_y = int(data.get("card_y", DEFAULT_CARD_Y))
-    card_w = int(data.get("card_w", DEFAULT_CARD_W))
+    top_x = int(data["card_x"]) if data.get("card_x") is not None else None
+    top_y = int(data["card_y"]) if data.get("card_y") is not None else None
+    top_w = int(data["card_w"]) if data.get("card_w") is not None else None
 
     for card in cards:
-        cx = int(card.get("card_x", card_x))
-        cy = int(card.get("card_y", card_y))
-        cw = int(card.get("card_w", card_w))
-        issues = validate_safe_zone(cx, cy, cw, len(card.get("rows") or []))
+        cx, cy, cw = resolve_card_box(card, top_x=top_x, top_y=top_y, top_w=top_w)
+        issues = validate_card_safe_zone(card, cx, cy, cw)
         if issues:
             raise SystemExit(f"卡片 {card.get('stem')} 越过安全区：" + "；".join(issues))
         for wmsg in _check_card_text_fit(card, total_categories=total_cats, card_w=cw):
@@ -473,9 +989,7 @@ def render_from_spec(
 
     for card in cards:
         stem = str(card["stem"])
-        cx = int(card.get("card_x", card_x))
-        cy = int(card.get("card_y", card_y))
-        cw = int(card.get("card_w", card_w))
+        cx, cy, cw = resolve_card_box(card, top_x=top_x, top_y=top_y, top_w=top_w)
         fr = draw_card(card, total_categories=total_cats, card_x=cx, card_y=cy, card_w=cw)
         png = static_dir / f"{stem}.png"
         fr.save(png)
@@ -494,7 +1008,7 @@ def render_from_spec(
             mov_paths.append((card, mov))
             print(f"[animated] {mov.name} ({mov.stat().st_size / 1024:.1f} KB, hold_last={not full_duration})")
 
-    sheet = build_preview_sheet(previews, prev_dir / "cards-preview.jpg", card_x=card_x, card_y=card_y, card_w=card_w)
+    sheet = build_preview_sheet(previews, prev_dir / "cards-preview.jpg", card_x=top_x, card_y=top_y, card_w=top_w)
     print(f"[preview] {sheet}")
 
     if register_media_dir is not None and not static_only:
