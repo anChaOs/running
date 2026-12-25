@@ -25,3 +25,4 @@ media: ~/Movies/running-content/2026-12-25-lsd-gel/
 
 - B 站：https://www.bilibili.com/video/BV1JsShzcEWS
 - YouTube：https://youtu.be/fda8Zp7gbfo
+- 抖音：https://v.douyin.com/45NQtIAbhx0/
