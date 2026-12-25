@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 
+ENGINE_ID = "faster-whisper"
 MODELSCOPE_REPO = "pengzhendong/faster-whisper-large-v3-turbo"
 MODELSCOPE_URL = "https://www.modelscope.cn/models/{repo}/resolve/master/{name}"
 MODEL_FILES = [
@@ -198,7 +200,7 @@ def resolve_prompt(arg: str | None, near: Path) -> str | None:
 PROMPT_MAX_CHARS = 120  # whisper 提示预算约 224 token，超了从前面截掉；按顿号整词截，前面的词留住
 
 
-def cap_prompt(prompt: str | None, limit: int = PROMPT_MAX_CHARS) -> str | None:
+def cap_prompt(prompt: str | None, limit: int = PROMPT_MAX_CHARS, *, quiet: bool = False) -> str | None:
     """长专名表只喂前面一段给识别；拼写统一 fix_terms 仍用全表。"""
     if not prompt or len(prompt) <= limit:
         return prompt
@@ -208,7 +210,8 @@ def cap_prompt(prompt: str | None, limit: int = PROMPT_MAX_CHARS) -> str | None:
         if len(nxt) > limit:
             break
         out = nxt
-    print(f"[asr] 专名表 {len(prompt)} 字，识别提示只取前 {len(out)} 字（拼写统一仍用全表）", file=sys.stderr)
+    if not quiet:
+        print(f"[asr] 专名表 {len(prompt)} 字，识别提示只取前 {len(out)} 字（拼写统一仍用全表）", file=sys.stderr)
     return out or prompt[:limit]
 
 
@@ -328,8 +331,43 @@ def ensure_wav(src: Path) -> Path:
 
 # ---------- 模型 ----------
 
+WEAK_MODEL_RE = re.compile(r"(?:^|[._-])(?:tiny|base|small|medium)(?:[._-]|$)", re.I)
+
+
+def assert_model_allowed(model_dir: Path) -> None:
+    """弱模型直接拒绝。对齐与离线回退默认使用 faster-whisper large-v3-turbo。"""
+    if os.environ.get("P3_ASR_ALLOW_WEAK") == "1":
+        return
+    if WEAK_MODEL_RE.search(Path(model_dir).name):
+        raise SystemExit(
+            f"拒绝弱识别模型 {Path(model_dir).name}。默认 faster-whisper large-v3-turbo。"
+            "若要换对齐引擎，请传入不小于 large 的 CTranslate2 目录，"
+            "并在 draft_subs、force_align、check_subs 传同一个 --model-dir。"
+        )
+
+
+def _is_default_turbo(model_dir: Path) -> bool:
+    model_dir = Path(model_dir).expanduser()
+    if model_dir.name != DEFAULT_MODEL_DIR.name:
+        return False
+    try:
+        return model_dir.resolve() == DEFAULT_MODEL_DIR.expanduser().resolve()
+    except OSError:
+        return False
+
+
 def ensure_model(model_dir: Path) -> Path:
-    """缺文件就从 ModelScope 下载（约 1.6 GB）。不碰 huggingface.co。"""
+    """默认目录缺文件才从 ModelScope 下载（约 1.6 GB）。不往自定义目录里灌默认模型。"""
+    model_dir = Path(model_dir).expanduser()
+    assert_model_allowed(model_dir)
+    if not _is_default_turbo(model_dir):
+        missing = [name for name in ("model.bin", "tokenizer.json") if not (model_dir / name).is_file()]
+        if missing or not model_dir.is_dir():
+            raise SystemExit(
+                f"识别模型目录不完整：{model_dir}（缺 {', '.join(missing) or '目录'}）。"
+                "默认仍是 faster-whisper large-v3-turbo；换模型时三个脚本需用同一个 --model-dir。"
+            )
+        return model_dir
     model_dir.mkdir(parents=True, exist_ok=True)
     for name in MODEL_FILES:
         dst = model_dir / name
@@ -348,16 +386,31 @@ def ensure_model(model_dir: Path) -> Path:
     return model_dir
 
 
+def model_identity(model_dir: Path) -> str:
+    """缓存键的模型标识。换目录名或换 model.bin / config.json 大小即失效。"""
+    model_dir = Path(model_dir).expanduser()
+    parts = [ENGINE_ID, model_dir.name]
+    for name in ("config.json", "model.bin"):
+        path = model_dir / name
+        if path.is_file():
+            parts.append(f"{name}:{path.stat().st_size}")
+    return "|".join(parts)
+
+
 _model = None
+_model_ident: str | None = None
 
 
 def get_model(model_dir: Path, compute_type: str = "int8"):
-    global _model
-    if _model is None:
+    global _model, _model_ident
+    model_dir = Path(model_dir).expanduser()
+    ident = model_identity(model_dir)
+    if _model is None or _model_ident != ident:
         from faster_whisper import WhisperModel
 
         ensure_model(model_dir)
         _model = WhisperModel(str(model_dir), device="cpu", compute_type=compute_type)
+        _model_ident = model_identity(model_dir)
     return _model
 
 
@@ -418,21 +471,52 @@ def transcribe_words(model, audio, *, prompt: str | None = None, offset: float =
     return out
 
 
-def cached_words(wav: Path, model_dir: Path, cache: Path | None, prompt: str | None) -> list[Word]:
+def words_cache_key(wav: Path, model_dir: Path, prompt: str | None) -> str:
+    """词级缓存键：绑定音频、引擎与模型文件大小、截断后的专名提示。"""
     st = wav.stat()
-    key = hashlib.sha1(f"{wav.resolve()}|{st.st_size}|{int(st.st_mtime)}|{model_dir.name}|{prompt or ''}".encode()).hexdigest()
-    if cache and cache.is_file():
+    hinted = cap_prompt(prompt, quiet=True) or ""
+    raw = f"{wav.resolve()}|{st.st_size}|{int(st.st_mtime)}|{model_identity(model_dir)}|{hinted}"
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+def read_cached_words(cache: Path, key: str) -> list[Word] | None:
+    """key 或 engine 对不上（含无 engine 字段的旧缓存）即视为失效。"""
+    if not cache.is_file():
+        return None
+    try:
         data = json.loads(cache.read_text(encoding="utf-8"))
-        if data.get("key") == key:
-            return [Word(**w) for w in data["words"]]
+    except json.JSONDecodeError:
+        return None
+    if data.get("key") != key or data.get("engine") != ENGINE_ID:
+        return None
+    return [Word(**w) for w in data["words"]]
+
+
+def cached_words(wav: Path, model_dir: Path, cache: Path | None, prompt: str | None) -> list[Word]:
+    model_dir = Path(model_dir).expanduser()
+    assert_model_allowed(model_dir)
+    key = words_cache_key(wav, model_dir, prompt)
+    if cache:
+        hit = read_cached_words(cache, key)
+        if hit is not None:
+            return hit
     t0 = time.time()
     print(f"[asr] 整条转写（词级时间）：{wav.name}，30 分钟音频在 M 系列 CPU 上约几分钟…", file=sys.stderr)
     words = transcribe_words(get_model(model_dir), load_audio(wav), prompt=prompt)
     print(f"[asr] 完成，用时 {time.time() - t0:.0f}s，{len(words)} 个词", file=sys.stderr)
     if cache:
         cache.parent.mkdir(parents=True, exist_ok=True)
+        fresh_key = words_cache_key(wav, model_dir, prompt)
         cache.write_text(
-            json.dumps({"key": key, "words": [w.__dict__ for w in words]}, ensure_ascii=False),
+            json.dumps(
+                {
+                    "key": fresh_key,
+                    "engine": ENGINE_ID,
+                    "model": model_identity(model_dir),
+                    "words": [w.__dict__ for w in words],
+                },
+                ensure_ascii=False,
+            ),
             encoding="utf-8",
         )
     return words

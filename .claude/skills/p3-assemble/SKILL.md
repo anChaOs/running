@@ -37,4 +37,4 @@ python tools/assemble/preview_episode.py \
 
 ## 可选：加 BGM
 
-常规口播加 BGM 优先走 `tools/audio/pipeline.py --bgm <音频>`（在响度校准前完成混音与频段让路）。若需对已导出成片临时补 BGM 或比赛现场分段混音，可在成片后用 `-c:v copy -c:a aac -b:a 192k` 无损换轨，保持全片约 `-16 LUFS`、真峰值 `<= -1.0 dBTP`，含现场音乐段落留白，替换前抽段试听。
+常规口播加 BGM 优先走 `tools/audio/pipeline.py finalize --bgm <音频>`（支持 `--bgm-start` 单段置入与 `--bgm-duck-db` 说话压低，在响度校准前完成混音与频段让路）。若需对已导出成片临时补 BGM 或比赛现场分段混音，可在成片后用 `-c:v copy -c:a aac -b:a 192k` 无损换轨，保持全片约 `-16 LUFS`、真峰值 `<= -1.0 dBTP`，含现场音乐段落留白，替换前抽段试听。

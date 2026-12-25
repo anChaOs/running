@@ -94,6 +94,26 @@ def test_media_sidecar_does_not_sit_beside_the_burned_final():
         assert names == ["subtitles.srt"]
 
 
+def test_hud_and_frame_safe_width():
+    """居中字幕安全宽：避开左列 HUD（x=40..290+20px → 1300px，约 15 汉字）与全帧边距（1760px，约 21 汉字）。"""
+    assert ta.safe_width_px(hud_safe=True) == 1300
+    assert ta.safe_width_px(hud_safe=False) == 1760
+    assert ta.overflow_kind("一" * 15) is None
+    assert not ta.line_overflows("一" * 15, hud_safe=True)
+    assert ta.overflow_kind("一" * 16) == "hud"
+    assert ta.line_overflows("一" * 16, hud_safe=True)
+    assert not ta.line_overflows("一" * 16, hud_safe=False)
+    assert ta.overflow_kind("一" * 21) == "hud"
+    assert ta.overflow_kind("一" * 22) == "frame"
+    assert ta.line_overflows("一" * 22, hud_safe=False)
+    # 中英数字混排按像素估算，16 字符但很窄不会误报撞 HUD
+    assert ta.overflow_kind("跑了15.98公里均配5分35") is None
+    assert ta.overflow_kind("pace 4:30") is None
+    # 多行按单行最大宽估算，与 overflow_kind 一致
+    assert ta.max_line_width_px("一" * 10 + "\\N" + "一" * 10) == ta.line_width_px("一" * 10)
+    assert ta.overflow_kind("一" * 10 + "\\N" + "一" * 10) is None
+
+
 def test_header_starts_with_script_info():
     text = ta.render_ass([("0:00:00.00", "0:00:01.00", "hi")])
     assert text.startswith("[Script Info]\n"), text[:40]

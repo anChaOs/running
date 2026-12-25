@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import log_timeline  # noqa: E402
 import subs_core as sc  # noqa: E402
 import todo_list  # noqa: E402
+import txt_to_ass  # noqa: E402
 
 MIN_DUR = 1.0
 HARD_PAUSE = 0.75  # 词间停顿 > 这个：必断
@@ -256,7 +257,11 @@ def _draft(args) -> int:
     for i in range(len(cues) - 1):
         if cues[i].end > cues[i + 1].start - 0.05:
             cues[i].end = max(cues[i].start + 0.3, cues[i + 1].start - 0.05)
-    header = ["# 字幕初稿（单行短条；时间是成片轴，草稿，未对口型）", "# 这一轮只改字。改好后跑 force_align.py 对时间。"]
+    header = [
+        "# 字幕初稿（单行短条；时间是成片轴，草稿，未对口型）",
+        "# 这一轮只改字。会撞 HUD 或出画的长条只拆开，不改字，不要改成两行。",
+        "# 改好后跑 force_align.py 对时间。",
+    ]
     txt.parent.mkdir(parents=True, exist_ok=True)
     sc.write_txt(txt, header, cues)
     draft = wav.with_name(f"draft-{wav.stem}.srt")
@@ -264,6 +269,12 @@ def _draft(args) -> int:
     pause_path = wav.with_suffix(".pause.txt")
     write_pause_stream(pause_path, tokens)
     print(f"cues={len(cues)}\n写入 {txt}\n原始初稿 {draft}（不要覆盖）\n停顿流 {pause_path}（供 Agent 断行纠错）")
+    frame_wide = [c.text for c in cues if txt_to_ass.overflow_kind(c.text) == "frame"]
+    hud_wide = [c.text for c in cues if txt_to_ass.overflow_kind(c.text) == "hud"]
+    if frame_wide:
+        print(f"出画 {len(frame_wide)} 条（>1760px，会顶出左右边）。只拆开不改字，勿改两行。例如：{frame_wide[0]}")
+    if hud_wide:
+        print(f"撞HUD {len(hud_wide)} 条（>1300px，居中会压近左列 HUD）。跑中段建议拆短。例如：{hud_wide[0]}")
     try:
         todo_list.mark(_media_dir_from_audio(Path(args.audio)), "subs", "waiting-review")
     except ValueError as exc:

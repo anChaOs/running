@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import draft_subs as ds  # noqa: E402
 import subs_core as sc  # noqa: E402
+import txt_to_ass  # noqa: E402
 
 DEFAULT_GLOSSARY = Path(__file__).resolve().parent / "running_glossary.txt"
 DEFAULT_MAX_CHARS = 16
@@ -624,8 +625,14 @@ def check_split_hygiene(
             rows.append({"kind": "括号注释", "i": i + 1, "start": c.start, "text": c.text, "detail": "Agent 不得自加，用户手加则保留"})
         if sc.CN_PUNCT.search(c.text):
             rows.append({"kind": "残留标点", "i": i + 1, "start": c.start, "text": c.text, "detail": "subtitles.txt 不留中文标点"})
+        ov = txt_to_ass.overflow_kind(c.text)
         if n > max_chars:
-            rows.append({"kind": "偏长行", "i": i + 1, "start": c.start, "text": c.text, "detail": f"{n} 字（建议 ≤{max_chars}）"})
+            extra = "；会顶出画面" if ov == "frame" else ("；跑中段会撞左列HUD" if ov == "hud" else "")
+            rows.append({"kind": "偏长行", "i": i + 1, "start": c.start, "text": c.text, "detail": f"{n} 字（建议 ≤{max_chars}{extra}）"})
+        elif ov == "frame":
+            rows.append({"kind": "出画", "i": i + 1, "start": c.start, "text": c.text, "detail": f"估算宽 {int(round(txt_to_ass.max_line_width_px(c.text)))}px > 1760px"})
+        elif ov == "hud":
+            rows.append({"kind": "撞HUD", "i": i + 1, "start": c.start, "text": c.text, "detail": f"估算宽 {int(round(txt_to_ass.max_line_width_px(c.text)))}px > 1300px，跑中段易贴左列HUD"})
         if i + 1 < len(edited_cues):
             nx = edited_cues[i + 1]
             if sc.ends_with_number(c.text) and sc.starts_with_unit_tail(nx.text):
