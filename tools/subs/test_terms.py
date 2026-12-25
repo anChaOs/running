@@ -90,6 +90,46 @@ def test_ensure_wav_from_edl():
         assert wav2 == wav and wav2.stat().st_mtime >= old_mtime  # 原片更新会重抽
 
 
+def test_cache_key_and_model_guard():
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        wav = root / "a.wav"
+        wav.write_bytes(b"RIFF")
+        model = root / "faster-whisper-large-v3-turbo"
+        model.mkdir()
+        (model / "config.json").write_text("{}", encoding="utf-8")
+        first = sc.words_cache_key(wav, model, "COROS")
+        second = sc.words_cache_key(wav, model, "COROS、Vaporfly")
+        assert first != second
+        (model / "model.bin").write_bytes(b"abc")
+        assert sc.words_cache_key(wav, model, "COROS") != first
+        cache = root / "a.words.json"
+        cache.write_text(
+            '{"key": "%s", "words": [{"s": 0, "e": 1, "w": "旧", "p": 1}]}' % first,
+            encoding="utf-8",
+        )
+        assert sc.read_cached_words(cache, first) is None
+        cache.write_text(
+            '{"key": "%s", "engine": "%s", "words": [{"s": 0, "e": 1, "w": "新", "p": 1}]}' % (first, sc.ENGINE_ID),
+            encoding="utf-8",
+        )
+        hit = sc.read_cached_words(cache, first)
+        assert hit is not None and hit[0].w == "新"
+        try:
+            sc.assert_model_allowed(root / "faster-whisper-tiny")
+        except SystemExit as exc:
+            assert "tiny" in str(exc)
+        else:
+            raise AssertionError("tiny model should be refused")
+        missing = root / "my-large-model"
+        try:
+            sc.ensure_model(missing)
+        except SystemExit as exc:
+            assert "不完整" in str(exc)
+        else:
+            raise AssertionError("custom model dir should not be downloaded")
+
+
 def test_cap_prompt():
     long = "、".join(f"专名{i:02d}" for i in range(60))
     out = sc.cap_prompt(long)

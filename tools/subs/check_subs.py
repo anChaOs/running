@@ -12,7 +12,7 @@
 机器过门 ≠ 可以写 subs: done：硬失败行仍须人听，用户确认（改好了 / 可以了）后才能写。
 提醒（逐条看，能改就改）：
   晚进 > 0.3s、短于 1s、超过 7 字/秒、单字条、停在「的/一个/了…」且紧接下一条、
-  重叠、\\N 或多行、括号注释
+  重叠、\\N 或多行、括号注释、撞左列 HUD（>1300px）或顶出画面（>1760px）
 另外列出噪声大、识别不可靠的时段，要人耳复听。
 
 用法：
@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import subs_core as sc  # noqa: E402
+import txt_to_ass  # noqa: E402
 
 EARLY_OUT = 0.3
 SEVERE_EARLY_OUT = 0.5  # 严重早收：绝对硬门槛，条数必须为 0
@@ -110,6 +111,13 @@ def main() -> int:
         # 文字 / 切条类提醒
         if "\\N" in c.text or "\n" in c.text:
             add(warn, "多行", c, i)
+        ov = txt_to_ass.overflow_kind(c.text)
+        if ov == "frame":
+            w_px = int(round(txt_to_ass.line_width_px(c.text)))
+            add(warn, "出画", c, i, f"估算宽 {w_px}px > {txt_to_ass.safe_width_px(hud_safe=False)}px，只拆不改字、勿改两行")
+        elif ov == "hud":
+            w_px = int(round(txt_to_ass.line_width_px(c.text)))
+            add(warn, "撞HUD", c, i, f"估算宽 {w_px}px > {txt_to_ass.safe_width_px(hud_safe=True)}px，跑中段会压近左列 HUD 跑鞋栏，建议拆行")
         if BRACKETS.search(c.text):
             add(warn, "括号（用户注释就保留，agent 加的才删）", c, i, BRACKETS.search(c.text).group(0))
         if d < 1.0:

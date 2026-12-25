@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""render_cards 自测（安全区校验 + 静态渲染 + 预览拼图，无需 ffmpeg）。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from PIL import Image
+
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS_DIR))
+sys.path.insert(0, str(TOOLS_DIR / "visuals"))
+
+import render_cards as rc  # noqa: E402
+
+
+def test_safe_zone_rejects_hud_and_subtitle_collisions() -> None:
+    # 默认中右落位 + 2 行，安全
+    assert rc.validate_safe_zone(rc.DEFAULT_CARD_X, rc.DEFAULT_CARD_Y, rc.DEFAULT_CARD_W, 2) == []
+    # 侵入左列 HUD
+    left_err = rc.validate_safe_zone(250, 330, 540, 2)
+    assert any("HUD" in msg for msg in left_err), left_err
+    # 压到底部字幕带（行数过多导致 bottom > 890）
+    sub_err = rc.validate_safe_zone(1080, 330, 540, 7)
+    assert any("字幕" in msg for msg in sub_err), sub_err
+    # 压到顶部进度条
+    top_err = rc.validate_safe_zone(1080, 80, 540, 1)
+    assert any("顶部" in msg for msg in top_err), top_err
+
+
+def test_static_render_and_preview_sheet() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        spec_path = root / "cards.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "total_categories": 3,
+                    "cards": [
+                        {
+                            "stem": "card-01",
+                            "cat_idx": 1,
+                            "title": "01 吃胶好处",
+                            "rows": [{"title": "稳住跑姿", "sub": "过90分钟补糖不掉状态"}],
+                            "start_s": 10.0,
+                            "end_s": 30.0,
+                        },
+                        {
+                            "stem": "card-02",
+                            "cat_idx": 2,
+                            "title": "02 常见误区",
+                            "rows": [
+                                {"title": "肌糖原 vs 血糖", "sub": "途中吃胶线粒体照样长"},
+                                {"title": "刻意低糖不更快", "sub": "全马大头仍靠糖原供能"},
+                            ],
+                            "start_s": 40.0,
+                            "end_s": 70.0,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res = rc.render_from_spec(spec_path, root, static_only=True)
+        assert res["count"] == 2
+        assert (root / "static" / "card-01.png").is_file()
+        assert (root / "static" / "card-02.png").is_file()
+        sheet = Path(res["preview"])
+        assert sheet.is_file()
+        with Image.open(sheet) as im:
+            assert im.width > 1000 and im.height > 200
+
+
+def test_animated_hold_last_register_matches_program_edl() -> None:
+    import shutil
+    import program_edl as edl
+
+    if not shutil.which("ffmpeg"):
+        return
+    with tempfile.TemporaryDirectory() as td:
+        media = Path(td)
+        (media / "logs").mkdir()
+        table = edl.empty_program("2026-12-25-demo")
+        table["program"] = [
+            {"id": "seg-1", "clip": "raw/run-a.mp4", "role": "run", "hud": True, "src_start_s": 0.0, "src_end_s": 60.0, "program_start_s": 0.0},
+        ]
+        edl.save(media, table)
+        ov_dir = media / "overlays"
+        ov_dir.mkdir()
+        spec_path = ov_dir / "cards.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "total_categories": 2,
+                    "cards": [
+                        {
+                            "stem": "demo-01",
+                            "cat_idx": 1,
+                            "title": "01 测试卡",
+                            "rows": [{"title": "短入场+定格", "sub": "配合 hold_last 快速导出"}],
+                            "start_s": 10.0,
+                            "end_s": 40.0,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        rc.render_from_spec(spec_path, ov_dir, static_only=False, register_media_dir=media)
+        mov = ov_dir / "animated" / "demo-01-alpha.mov"
+        assert mov.is_file() and mov.stat().st_size > 1000
+        updated = edl.load_media(media)
+        assert len(updated["overlays"]) == 1
+        ov = updated["overlays"][0]
+        assert ov["hold_last"] is True
+        assert ov["fade_out"] == 0.35
+        assert ov["asset"] == "overlays/animated/demo-01-alpha.mov"
+        assert ov["program_start_s"] == 10.0 and ov["program_end_s"] == 40.0
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("ok", name)
