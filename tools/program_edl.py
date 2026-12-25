@@ -269,6 +269,77 @@ def set_lead(table: dict, lead: dict | None) -> dict:
     return table
 
 
+def locate_program_span(table: dict, start_s: float, end_s: float, *, fps: int = 30) -> list[dict]:
+    """把成片时间窗 [start_s, end_s] 按整数帧时间轴反查回原片片段，供冷开场提案生成 lead 命令。"""
+    s0 = _finite(start_s, "start_s")
+    s1 = _finite(end_s, "end_s")
+    _check_range(s0, s1, "program span")
+    timeline = frame_timeline(table, fps=fps)
+    if not timeline:
+        raise ValueError("program timeline is empty")
+    total = frame_program_duration(table, fps=fps)
+    if s0 >= total:
+        raise ValueError(f"start_s ({s0:.3f}s) exceeds program duration ({total:.3f}s)")
+    if s1 > total + 0.1:
+        raise ValueError(f"end_s ({s1:.3f}s) exceeds program duration ({total:.3f}s)")
+    matches: list[dict] = []
+    for sl in timeline:
+        p0 = sl["program_start_frame"] / fps
+        p1 = (sl["program_start_frame"] + sl["frames"]) / fps
+        ov0 = max(s0, p0)
+        ov1 = min(s1, p1)
+        if ov1 - ov0 < 0.001:
+            continue
+        src0 = round(float(sl["src_start_s"]) + (ov0 - p0), 3)
+        src1 = round(float(sl["src_start_s"]) + (ov1 - p0), 3)
+        if src1 <= src0:
+            continue
+        matches.append(
+            {
+                "seg_id": str(sl["id"]),
+                "type": str(sl["type"]),
+                "clip": str(sl["clip"]),
+                "hud": bool(sl.get("hud")),
+                "program_start_s": round(ov0, 3),
+                "program_end_s": round(ov1, 3),
+                "src_start_s": src0,
+                "src_end_s": src1,
+                "duration_s": round(src1 - src0, 3),
+            }
+        )
+    if not matches:
+        raise ValueError(f"no program segment overlaps [{s0:.3f}s, {s1:.3f}s]")
+    return matches
+
+
+def format_lead_command(
+    media_dir: Path | str,
+    match: dict,
+    *,
+    hud: bool | None = None,
+) -> str:
+    """将反查到的原片区间拼成可直接执行的 program_edl.py lead 命令。"""
+    import shlex
+
+    use_hud = bool(match.get("hud")) if hud is None else bool(hud)
+    parts = [
+        "python",
+        "tools/program_edl.py",
+        "--media-dir",
+        str(media_dir),
+        "lead",
+        "--clip",
+        str(match["clip"]),
+        "--start",
+        f"{float(match['src_start_s']):.3f}",
+        "--end",
+        f"{float(match['src_end_s']):.3f}",
+    ]
+    if use_hud:
+        parts.append("--hud")
+    return " ".join(shlex.quote(p) for p in parts)
+
+
 def add_insert(table: dict, insert: dict) -> dict:
     _refuse_if_frozen(table)
     had = bool(table.get("program"))
@@ -1359,6 +1430,14 @@ def main(argv: list[str] | None = None) -> int:
     lead_p.add_argument("--end", type=float, required=True)
     lead_p.add_argument("--hud", action="store_true")
 
+    loc_p = sub.add_parser("locate-lead", help="Map a program time span back to source clip and print lead command")
+    loc_p.add_argument("--start", type=_parse_timecode_arg, required=True, help="Program start (sec or MM:SS / HH:MM:SS)")
+    loc_p.add_argument("--end", type=_parse_timecode_arg, required=True, help="Program end (sec or MM:SS / HH:MM:SS)")
+    loc_hud = loc_p.add_mutually_exclusive_group()
+    loc_hud.add_argument("--hud", action="store_true", help="Force --hud in generated lead command")
+    loc_hud.add_argument("--no-hud", action="store_true", help="Omit --hud in generated lead command")
+    loc_p.add_argument("--json", action="store_true", help="Print matches as JSON")
+
     ins_p = sub.add_parser("insert")
     ins_p.add_argument("--id", required=True)
     ins_p.add_argument("--clip", required=True)
@@ -1518,6 +1597,37 @@ def main(argv: list[str] | None = None) -> int:
                 "clip": lead_clip, "src_start_s": args.start, "src_end_s": args.end, "hud": args.hud,
             }))
             todo_list.clear_prep(media)
+        elif args.cmd == "locate-lead":
+            table = load_media(media)
+            matches = locate_program_span(table, args.start, args.end)
+            hud_override = True if args.hud else (False if args.no_hud else None)
+            if args.json:
+                payload = [
+                    {**m, "command": format_lead_command(args.media_dir, m, hud=hud_override)}
+                    for m in matches
+                ]
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                return 0
+            if len(matches) == 1:
+                m = matches[0]
+                print(
+                    f"match: {m['seg_id']} ({m['clip']}) "
+                    f"program {m['program_start_s']:.3f}..{m['program_end_s']:.3f}s -> "
+                    f"src {m['src_start_s']:.3f}..{m['src_end_s']:.3f}s ({m['duration_s']:.3f}s)"
+                )
+                print(format_lead_command(args.media_dir, m, hud=hud_override))
+            else:
+                print(f"span crosses {len(matches)} segments (review before setting lead):")
+                for m in matches:
+                    print(
+                        f"  - {m['seg_id']} [{m['type']}] {m['clip']} "
+                        f"program {m['program_start_s']:.3f}..{m['program_end_s']:.3f}s -> "
+                        f"src {m['src_start_s']:.3f}..{m['src_end_s']:.3f}s ({m['duration_s']:.3f}s)"
+                    )
+                primary = max(matches, key=lambda item: item["duration_s"])
+                print("suggested (longest segment):")
+                print(format_lead_command(args.media_dir, primary, hud=hud_override))
+            return 0
         elif args.cmd == "insert":
             table = load_media(media)
             ins_clip = media_layout.rel_media_path(
