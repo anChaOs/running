@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """生成零版权原创器乐 BGM 曲库（48kHz/24-bit WAV Loop + Tail）与 manifest.json，以及 card-pop.wav。
 
-严格遵循 knowledge/production/背景音乐制作流程.md 的声学规范：
-  - 纯器乐、零人声/零黑胶底噪/零高频密集沙锤
-  - 温暖克制脉冲合成器 + 电钢和声 + 闷音贝斯 + 低瞬态软底鼓
-  - Mid/Side 声场让位（低频居中、和声展开两侧），主动避让 300Hz–3.5kHz 口播区
+严格遵循 knowledge/production/背景音乐制作流程.md 的声学规范，面向「严肃业余跑者的破三实验室」现代干脆节奏感：
+  - 纯器乐、零人声/零黑胶底噪/零刺耳高频沙锤
+  - 紧致有弹性的电子底鼓 + 干脆反拍击打 + 切分滤波贝斯 + 利落合成器/电钢拨弦 + 轻微底鼓侧链呼吸感
+  - Mid/Side 声场让位（低频居中、和声/拨弦展开两侧），主动避让 1–3.5 kHz 口播核心区
   - 无缝 wrap-around 循环体（零咔哒）+ 独立自然混响尾音（Tail）
   - 统一母带标定至 -15 LUFS / <= -1.5 dBTP（48kHz / 24-bit 立体声 WAV）
 
 用法：
   python tools/audio/generate_bgm_library.py
-  python tools/audio/generate_bgm_library.py --bgm-dir ~/Movies/running-content/.bgm --write-card-sfx
+  python tools/audio/generate_bgm_library.py --bgm-dir ~/Movies/running-content/.bgm --force --write-card-sfx
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def _midi_to_hz(midi: float) -> float:
     return 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
 
 
-def _soft_env(n: int, sr: int, att_s: float, dec_s: float, rel_s: float = 0.04) -> np.ndarray:
+def _soft_env(n: int, sr: int, att_s: float, dec_s: float, rel_s: float = 0.02) -> np.ndarray:
     t = np.arange(n, dtype=np.float64) / sr
     env = np.exp(-t / max(dec_s, 1e-3))
     att_n = min(n, max(1, int(round(att_s * sr))))
@@ -58,80 +58,125 @@ def _soft_env(n: int, sr: int, att_s: float, dec_s: float, rel_s: float = 0.04) 
     return env
 
 
-def _synth_ep_note(midi: float, dur_s: float, sr: int, vel: float = 0.7) -> np.ndarray:
-    """Warm Rhodes-like electric piano note (gentle harmonic decay, zero harsh HF)."""
+def _synth_punchy_kick(sr: int, vel: float = 0.78) -> np.ndarray:
+    """Tight, punchy modern electronic kick (fast 175Hz->48Hz sweep + subtle click body, zero mud)."""
+    dur_s = 0.18
+    n = int(round(dur_s * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    freq = 48.0 + 130.0 * np.exp(-t / 0.014)
+    phase = 2.0 * np.pi * np.cumsum(freq) / sr
+    body = np.sin(phase) + 0.16 * np.tanh(1.8 * np.sin(phase)) * np.exp(-t / 0.025)
+    # Controlled punch transient centered around 240Hz (audible on phone speakers without harsh HF)
+    punch = 0.28 * np.sin(2.0 * np.pi * 240.0 * t) * np.exp(-t / 0.008)
+    env = _soft_env(n, sr, att_s=0.002, dec_s=0.068, rel_s=0.02)
+    return (body + punch) * env * vel * 0.44
+
+
+def _synth_crisp_backbeat(sr: int, vel: float = 0.42, seed: int = 7) -> np.ndarray:
+    """Dry, tight modern rim/clap backbeat (band-limited 480-2400Hz, 55ms, zero long hiss)."""
+    dur_s = 0.065
+    n = int(round(dur_s * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    rng = np.random.default_rng(seed)
+    noise = rng.standard_normal(n)
+    sos_bp = butter(3, [650.0 / (sr / 2.0), 2500.0 / (sr / 2.0)], btype="bandpass", output="sos")
+    snap = sosfiltfilt(sos_bp, noise)
+    # Subtle micro-double-hit feel (10ms flam) like a restrained studio clap/rim
+    flam = int(round(0.009 * sr))
+    snap_env = np.exp(-t / 0.015)
+    if flam < n:
+        snap_env[flam:] += 0.55 * np.exp(-(t[flam:] - 0.009) / 0.018)
+    wood = np.sin(2.0 * np.pi * 430.0 * t) * np.exp(-t / 0.012)
+    sig = snap * snap_env * 0.55 + wood * 0.45
+    att_n = max(1, int(round(0.0015 * sr)))
+    sig[:att_n] *= np.linspace(0.0, 1.0, att_n)
+    rel_n = max(1, int(round(0.010 * sr)))
+    sig[-rel_n:] *= 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, rel_n))
+    peak = float(np.max(np.abs(sig))) + 1e-9
+    return (sig / peak) * vel * 0.30
+
+
+def _synth_tight_tick(sr: int, vel: float = 0.20, bright: bool = False) -> np.ndarray:
+    """Short 24ms muted percussive pulse tick (keeps forward motion without metallic shaker hiss)."""
+    dur_s = 0.028
+    n = int(round(dur_s * sr))
+    t = np.arange(n, dtype=np.float64) / sr
+    f1 = 1180.0 if bright else 760.0
+    f2 = 1780.0 if bright else 1140.0
+    tone = 0.72 * np.sin(2.0 * np.pi * f1 * t) + 0.28 * np.sin(2.0 * np.pi * f2 * t)
+    env = _soft_env(n, sr, att_s=0.0012, dec_s=0.0085, rel_s=0.006)
+    return tone * env * vel * 0.24
+
+
+def _synth_driving_bass(midi: float, dur_s: float, sr: int, vel: float = 0.80, punch: float = 0.8) -> np.ndarray:
+    """Tight, bouncy synth pluck bass with harmonic filter sweep (cuts cleanly on phone speakers)."""
     n = max(1, int(round(dur_s * sr)))
     t = np.arange(n, dtype=np.float64) / sr
     f0 = _midi_to_hz(midi)
-    body = (
+    # Time-varying harmonic richness emulating resonant lowpass pluck envelope
+    filt_env = np.exp(-t / 0.075) * punch
+    wave = (
         1.00 * np.sin(2.0 * np.pi * f0 * t)
-        + 0.24 * np.sin(2.0 * np.pi * (2.0 * f0) * t) * np.exp(-t / 0.45)
-        + 0.07 * np.sin(2.0 * np.pi * (3.0 * f0) * t) * np.exp(-t / 0.18)
-        + 0.05 * np.sin(2.0 * np.pi * (4.0 * f0) * t) * np.exp(-t / 0.055)
+        + (0.42 + 0.38 * filt_env) * np.sin(2.0 * np.pi * (2.0 * f0) * t)
+        + (0.14 + 0.30 * filt_env) * np.sin(2.0 * np.pi * (3.0 * f0) * t)
+        + (0.04 + 0.16 * filt_env) * np.sin(2.0 * np.pi * (4.0 * f0) * t)
     )
-    env = _soft_env(n, sr, att_s=0.012, dec_s=max(0.6, dur_s * 0.65), rel_s=min(0.18, dur_s * 0.2))
-    return (body * env * vel * 0.24).astype(np.float64)
+    wave = np.tanh(wave * 1.15)
+    env = _soft_env(n, sr, att_s=0.004, dec_s=max(0.14, dur_s * 0.72), rel_s=min(0.035, dur_s * 0.22))
+    return wave * env * vel * 0.30
 
 
-def _synth_pad_chord(midis: list[float], dur_s: float, sr: int, vel: float = 0.5, lfo_hz: float = 0.25) -> tuple[np.ndarray, np.ndarray]:
-    """Wide stereo warm analog pad with subtle L/R detune (leaves center open for voice)."""
+def _synth_synth_pluck(midi: float, dur_s: float, sr: int, vel: float = 0.62, brightness: float = 0.75) -> np.ndarray:
+    """Crisp, modern muted synth pluck / staccato electric keys (rhythmic, energetic, never mushy)."""
+    n = max(1, int(round(dur_s * sr)))
+    t = np.arange(n, dtype=np.float64) / sr
+    f0 = _midi_to_hz(midi)
+    br = np.exp(-t / 0.085) * brightness
+    # Slight dual-oscillator warmth + crisp harmonic attack
+    osc = (
+        0.55 * np.sin(2.0 * np.pi * f0 * t)
+        + 0.45 * np.sin(2.0 * np.pi * (f0 * 1.0025) * t + 0.4)
+        + (0.28 + 0.36 * br) * np.sin(2.0 * np.pi * (2.0 * f0) * t)
+        + (0.08 + 0.22 * br) * np.sin(2.0 * np.pi * (3.0 * f0) * t)
+        + (0.12 * br) * np.sin(2.0 * np.pi * (4.0 * f0) * t) * np.exp(-t / 0.035)
+    )
+    env = _soft_env(n, sr, att_s=0.0035, dec_s=max(0.12, dur_s * 0.52), rel_s=min(0.04, dur_s * 0.25))
+    return osc * env * vel * 0.24
+
+
+def _synth_chord_stab(midis: list[float], dur_s: float, sr: int, vel: float = 0.50, brightness: float = 0.7) -> tuple[np.ndarray, np.ndarray]:
+    """Rhythmic wide-stereo chord stab (short, springy, keeps center open for voice)."""
+    n = max(1, int(round(dur_s * sr)))
+    left = np.zeros(n, dtype=np.float64)
+    right = np.zeros(n, dtype=np.float64)
+    norm = max(1.0, len(midis) * 0.95)
+    for idx, m in enumerate(midis):
+        voice = _synth_synth_pluck(m, dur_s, sr, vel=vel / norm, brightness=brightness)
+        pan = -0.65 if (idx % 2 == 0) else 0.65
+        angle = (pan + 1.0) * math.pi / 4.0
+        left += voice * math.cos(angle)
+        right += voice * math.sin(angle)
+    return left, right
+
+
+def _synth_light_pad(midis: list[float], dur_s: float, sr: int, vel: float = 0.22) -> tuple[np.ndarray, np.ndarray]:
+    """Thin, airy side-only warm glue pad (kept quiet so rhythm & plucks stay front-and-center)."""
     n = max(1, int(round(dur_s * sr)))
     t = np.arange(n, dtype=np.float64) / sr
     left = np.zeros(n, dtype=np.float64)
     right = np.zeros(n, dtype=np.float64)
     for idx, m in enumerate(midis):
         f0 = _midi_to_hz(m)
-        det = 0.0022 * (1.0 if idx % 2 == 0 else -1.0)
-        ph_l = 2.0 * np.pi * f0 * (1.0 + det) * t + idx * 0.7
-        ph_r = 2.0 * np.pi * f0 * (1.0 - det) * t + idx * 1.3 + 0.9
-        # Warm triangle-like soft harmonics
-        wl = np.sin(ph_l) + 0.22 * np.sin(2.0 * ph_l) - 0.07 * np.sin(3.0 * ph_l)
-        wr = np.sin(ph_r) + 0.22 * np.sin(2.0 * ph_r) - 0.07 * np.sin(3.0 * ph_r)
-        left += wl
-        right += wr
-    norm = max(1.0, len(midis) * 1.1)
-    lfo = 0.88 + 0.12 * np.sin(2.0 * np.pi * lfo_hz * t)
+        det = 0.003 * (1.0 if idx % 2 == 0 else -1.0)
+        left += np.sin(2.0 * np.pi * f0 * (1.0 + det) * t + idx * 0.8)
+        right += np.sin(2.0 * np.pi * f0 * (1.0 - det) * t + idx * 1.5 + 1.1)
+    norm = max(1.0, len(midis) * 1.15)
     env = np.ones(n, dtype=np.float64)
-    fade_n = min(n // 3, max(1, int(round(0.35 * sr))))
+    fade_n = min(n // 3, max(1, int(round(0.18 * sr))))
     env[:fade_n] *= 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fade_n))
     env[-fade_n:] *= 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade_n))
-    gain = (vel * 0.20 / norm) * lfo * env
-    return left * gain, right * gain
-
-
-def _synth_bass_note(midi: float, dur_s: float, sr: int, vel: float = 0.75) -> np.ndarray:
-    """Centered warm muted bass with audible 2nd harmonic contour for phone speakers."""
-    n = max(1, int(round(dur_s * sr)))
-    t = np.arange(n, dtype=np.float64) / sr
-    f0 = _midi_to_hz(midi)
-    wave = (
-        1.0 * np.sin(2.0 * np.pi * f0 * t)
-        + 0.34 * np.sin(2.0 * np.pi * (2.0 * f0) * t) * np.exp(-t / 0.35)
-        + 0.08 * np.sin(2.0 * np.pi * (3.0 * f0) * t) * np.exp(-t / 0.14)
-    )
-    env = _soft_env(n, sr, att_s=0.014, dec_s=max(0.28, dur_s * 0.75), rel_s=min(0.08, dur_s * 0.25))
-    return wave * env * vel * 0.30
-
-
-def _synth_soft_kick(sr: int, vel: float = 0.65) -> np.ndarray:
-    """Low-transient soft electronic pulse kick (no sharp click)."""
-    dur_s = 0.22
-    n = int(round(dur_s * sr))
-    t = np.arange(n, dtype=np.float64) / sr
-    freq = 48.0 + 62.0 * np.exp(-t / 0.024)
-    phase = 2.0 * np.pi * np.cumsum(freq) / sr
-    env = _soft_env(n, sr, att_s=0.005, dec_s=0.075, rel_s=0.03)
-    return np.sin(phase) * env * vel * 0.36
-
-
-def _synth_warm_pulse(sr: int, vel: float = 0.22) -> np.ndarray:
-    """Muted wooden rim/pulse tap centered ~520Hz (zero metallic shaker hiss)."""
-    dur_s = 0.065
-    n = int(round(dur_s * sr))
-    t = np.arange(n, dtype=np.float64) / sr
-    tone = np.sin(2.0 * np.pi * 520.0 * t) + 0.35 * np.sin(2.0 * np.pi * 880.0 * t)
-    env = _soft_env(n, sr, att_s=0.003, dec_s=0.016, rel_s=0.012)
-    return tone * env * vel * 0.26
+    g = (vel * 0.16 / norm) * env
+    return left * g, right * g
 
 
 def _add_stereo(buf: np.ndarray, start_i: int, sig_l: np.ndarray, sig_r: np.ndarray | None = None, pan: float = 0.0) -> None:
@@ -152,15 +197,37 @@ def _add_stereo(buf: np.ndarray, start_i: int, sig_l: np.ndarray, sig_r: np.ndar
     buf[start_i:end_i, 1] += r_part[:k]
 
 
-def _apply_clean_room_reverb(stereo: np.ndarray, sr: int, mix: float = 0.16) -> np.ndarray:
-    """Restrained stereo room reflections (warm LP-damped taps, never muddy)."""
+def _apply_sidechain_duck(buf: np.ndarray, kick_times_s: list[float], sr: int, depth: float = 0.28, release_s: float = 0.14) -> np.ndarray:
+    """Gentle modern sidechain pump on harmonic bus whenever the kick hits (creates forward groove!)."""
+    if not kick_times_s or depth <= 0.0:
+        return buf
+    n = buf.shape[0]
+    env = np.ones(n, dtype=np.float64)
+    att_n = max(1, int(round(0.006 * sr)))
+    rel_n = max(1, int(round(release_s * sr)))
+    duck = 1.0 - max(0.0, min(0.75, depth))
+    curve = np.concatenate([
+        np.linspace(1.0, duck, att_n),
+        duck + (1.0 - duck) * (1.0 - np.exp(-np.linspace(0.0, 3.8, rel_n))),
+    ])
+    c_len = len(curve)
+    for kt in kick_times_s:
+        i0 = int(round(kt * sr))
+        if i0 >= n:
+            continue
+        k = min(c_len, n - i0)
+        env[i0 : i0 + k] = np.minimum(env[i0 : i0 + k], curve[:k])
+    return buf * env[:, None]
+
+
+def _apply_tight_room_reverb(stereo: np.ndarray, sr: int, mix: float = 0.14) -> np.ndarray:
+    """Clean, tight studio room reflections (keeps groove crisp and dry)."""
     taps = [
-        (0.023, 0.34, 0.16),
-        (0.041, 0.15, 0.32),
-        (0.067, 0.24, 0.18),
-        (0.098, 0.14, 0.22),
-        (0.142, 0.16, 0.11),
-        (0.195, 0.09, 0.14),
+        (0.019, 0.32, 0.14),
+        (0.037, 0.14, 0.30),
+        (0.061, 0.22, 0.16),
+        (0.093, 0.12, 0.18),
+        (0.138, 0.11, 0.09),
     ]
     wet = np.zeros_like(stereo)
     n = stereo.shape[0]
@@ -170,14 +237,14 @@ def _apply_clean_room_reverb(stereo: np.ndarray, sr: int, mix: float = 0.16) -> 
             continue
         wet[d:, 0] += stereo[:-d, 0] * gl
         wet[d:, 1] += stereo[:-d, 1] * gr
-    sos_lp = butter(2, 2200.0 / (sr / 2.0), btype="lowpass", output="sos")
+    sos_lp = butter(2, 2800.0 / (sr / 2.0), btype="lowpass", output="sos")
     wet[:, 0] = sosfiltfilt(sos_lp, wet[:, 0])
     wet[:, 1] = sosfiltfilt(sos_lp, wet[:, 1])
     return stereo + wet * mix
 
 
 def _render_track_spec(spec: dict[str, Any], sr: int = SR) -> tuple[np.ndarray, np.ndarray]:
-    """Render seamless wrap-around loop + natural chord tail for one track spec."""
+    """Render energetic, modern seamless wrap-around loop + natural chord tail for one track spec."""
     bpm = float(spec["bpm"])
     beat_s = 60.0 / bpm
     bar_s = 4.0 * beat_s
@@ -186,94 +253,126 @@ def _render_track_spec(spec: dict[str, Any], sr: int = SR) -> tuple[np.ndarray, 
     bars_total = len(chords) * cycles
     loop_dur_s = bars_total * bar_s
     n_loop = int(round(loop_dur_s * sr))
-    extra_s = 2.5
+    extra_s = 1.8
     n_ext = n_loop + int(round(extra_s * sr))
 
-    pad_buf = np.zeros((n_ext, 2), dtype=np.float64)
-    ep_buf = np.zeros((n_ext, 2), dtype=np.float64)
-    rhythm_buf = np.zeros((n_ext, 2), dtype=np.float64)
+    harm_buf = np.zeros((n_ext, 2), dtype=np.float64)
+    bass_buf = np.zeros((n_ext, 2), dtype=np.float64)
+    drum_buf = np.zeros((n_ext, 2), dtype=np.float64)
 
-    kick = _synth_soft_kick(sr, vel=float(spec.get("kick_vel", 0.55)))
-    pulse = _synth_warm_pulse(sr, vel=float(spec.get("pulse_vel", 0.22)))
-    kick_beats: tuple[float, ...] = tuple(spec.get("kick_beats", ()))
-    pulse_beats: tuple[float, ...] = tuple(spec.get("pulse_beats", ()))
-    arp_beats: tuple[float, ...] = tuple(spec.get("arp_beats", ()))
-    bass_beats: tuple[float, ...] = tuple(spec.get("bass_beats", (0.0, 2.0)))
+    kick = _synth_punchy_kick(sr, vel=float(spec.get("kick_vel", 0.78)))
+    backbeat = _synth_crisp_backbeat(sr, vel=float(spec.get("backbeat_vel", 0.42)), seed=int(spec.get("seed", 7)))
+    tick_lo = _synth_tight_tick(sr, vel=float(spec.get("tick_vel", 0.22)), bright=False)
+    tick_hi = _synth_tight_tick(sr, vel=float(spec.get("tick_vel", 0.22)) * 1.15, bright=True)
+
+    kick_beats: tuple[float, ...] = tuple(spec.get("kick_beats", (0.0, 1.0, 2.0, 3.0)))
+    backbeat_beats: tuple[float, ...] = tuple(spec.get("backbeat_beats", (1.0, 3.0)))
+    tick_pattern: tuple[tuple[float, bool, float], ...] = tuple(spec.get("tick_pattern", ()))
+    # bass_pattern: list of (beat_offset, dur_beats, semitone_offset, vel_scale)
+    bass_pattern: tuple[tuple[float, float, int, float], ...] = tuple(spec["bass_pattern"])
+    # stab_beats: list of (beat_offset, dur_beats, vel_scale)
+    stab_pattern: tuple[tuple[float, float, float], ...] = tuple(spec.get("stab_pattern", ()))
+    # arp_pattern: list of (beat_offset, note_index, dur_beats, vel_scale)
+    arp_pattern: tuple[tuple[float, int, float, float], ...] = tuple(spec.get("arp_pattern", ()))
+
+    kick_times: list[float] = []
+    brightness = float(spec.get("brightness", 0.75))
 
     for bar_i in range(bars_total):
         root_midi, chord_midis = chords[bar_i % len(chords)]
         bar_t = bar_i * bar_s
-        # Pad chord across the full bar (pushed to sides)
-        pl, pr = _synth_pad_chord(
-            chord_midis, bar_s + 0.35, sr, vel=float(spec.get("pad_vel", 0.52)), lfo_hz=float(spec.get("lfo_hz", 0.22))
-        )
-        _add_stereo(pad_buf, int(round(bar_t * sr)), pl, pr)
 
-        # Bass contour (centered)
-        for bi, b_off in enumerate(bass_beats):
-            bt = bar_t + b_off * beat_s
-            note_m = root_midi if bi == 0 else (root_midi + 7 if (bar_i % 2 == 1 and bi == len(bass_beats) - 1) else root_midi)
-            bn = _synth_bass_note(note_m, min(beat_s * 1.6, bar_s * 0.48), sr, vel=float(spec.get("bass_vel", 0.65)))
-            _add_stereo(rhythm_buf, int(round(bt * sr)), bn, pan=0.0)
+        # Very light background pad glue (pushed wide to sides so groove never turns sleepy)
+        pad_vel = float(spec.get("pad_vel", 0.20))
+        if pad_vel > 0.01:
+            pl, pr = _synth_light_pad(chord_midis, bar_s + 0.15, sr, vel=pad_vel)
+            _add_stereo(harm_buf, int(round(bar_t * sr)), pl, pr)
 
-        # Subtle EP harmonic arpeggio/punctuation (panned gently left/right so center voice stays clear)
-        for ai, a_off in enumerate(arp_beats):
-            at = bar_t + a_off * beat_s
-            note_m = chord_midis[(ai + bar_i) % len(chord_midis)]
-            ep = _synth_ep_note(note_m, beat_s * 1.9, sr, vel=float(spec.get("ep_vel", 0.45)))
-            pan = -0.42 if (ai % 2 == 0) else 0.42
-            _add_stereo(ep_buf, int(round(at * sr)), ep, pan=pan)
+        # Rhythmic chord stabs (bouncy syncopation)
+        for b_off, dur_b, v_sc in stab_pattern:
+            sl, sr_sig = _synth_chord_stab(
+                chord_midis, dur_b * beat_s, sr, vel=float(spec.get("stab_vel", 0.56)) * v_sc, brightness=brightness
+            )
+            _add_stereo(harm_buf, int(round((bar_t + b_off * beat_s) * sr)), sl, sr_sig)
 
-        # Low-transient rhythm pulse
+        # Rhythmic synth pluck arpeggio (alternating stereo left/right for lively movement)
+        for ai, (a_off, n_idx, dur_b, v_sc) in enumerate(arp_pattern):
+            m = chord_midis[(n_idx + (bar_i % 2)) % len(chord_midis)]
+            # Subtle octave sparkle on bar 4 turnaround for energy lift
+            if bar_i % 4 == 3 and ai == len(arp_pattern) - 1:
+                m += 12
+            plk = _synth_synth_pluck(
+                m, dur_b * beat_s, sr, vel=float(spec.get("arp_vel", 0.54)) * v_sc, brightness=brightness
+            )
+            pan = -0.48 if (ai % 2 == 0) else 0.48
+            _add_stereo(harm_buf, int(round((bar_t + a_off * beat_s) * sr)), plk, pan=pan)
+
+        # Syncopated driving bassline (centered)
+        for b_off, dur_b, semi_off, v_sc in bass_pattern:
+            bn = _synth_driving_bass(
+                root_midi + semi_off,
+                dur_b * beat_s,
+                sr,
+                vel=float(spec.get("bass_vel", 0.78)) * v_sc,
+                punch=float(spec.get("bass_punch", 0.85)),
+            )
+            _add_stereo(bass_buf, int(round((bar_t + b_off * beat_s) * sr)), bn, pan=0.0)
+
+        # Tight drums & rhythmic ticks
         for kb in kick_beats:
-            _add_stereo(rhythm_buf, int(round((bar_t + kb * beat_s) * sr)), kick, pan=0.0)
-        for pb in pulse_beats:
-            pan = 0.25 if int(round(pb * 2)) % 2 == 0 else -0.25
-            _add_stereo(rhythm_buf, int(round((bar_t + pb * beat_s) * sr)), pulse, pan=pan)
+            kt = bar_t + kb * beat_s
+            kick_times.append(kt)
+            _add_stereo(drum_buf, int(round(kt * sr)), kick, pan=0.0)
+        for bb in backbeat_beats:
+            _add_stereo(drum_buf, int(round((bar_t + bb * beat_s) * sr)), backbeat, pan=0.04)
+        for tb, is_bright, v_sc in tick_pattern:
+            t_sig = (tick_hi if is_bright else tick_lo) * v_sc
+            pan = 0.28 if is_bright else -0.28
+            _add_stereo(drum_buf, int(round((bar_t + tb * beat_s) * sr)), t_sig, pan=pan)
 
-    # Filter pad warmly (< 850Hz) and push stereo width slightly via Mid/Side
-    sos_pad_lp = butter(4, float(spec.get("pad_lp_hz", 780.0)) / (sr / 2.0), btype="lowpass", output="sos")
-    for ch in range(2):
-        pad_buf[:, ch] = sosfiltfilt(sos_pad_lp, pad_buf[:, ch])
-    mid = 0.5 * (pad_buf[:, 0] + pad_buf[:, 1])
-    side = 0.5 * (pad_buf[:, 0] - pad_buf[:, 1])
-    pad_buf[:, 0] = mid * 0.65 + side * 1.35
-    pad_buf[:, 1] = mid * 0.65 - side * 1.35
+    # Apply subtle sidechain pump to harmonic bus + push Mid/Side width for vocal clearance
+    harm_buf = _apply_sidechain_duck(
+        harm_buf, kick_times, sr, depth=float(spec.get("sidechain_depth", 0.28)), release_s=beat_s * 0.32
+    )
+    mid = 0.5 * (harm_buf[:, 0] + harm_buf[:, 1])
+    side = 0.5 * (harm_buf[:, 0] - harm_buf[:, 1])
+    harm_buf[:, 0] = mid * 0.62 + side * 1.38
+    harm_buf[:, 1] = mid * 0.62 - side * 1.38
+    harm_wet = _apply_tight_room_reverb(harm_buf, sr, mix=float(spec.get("reverb_mix", 0.14)))
 
-    # Restrained room reverb on EP + pad only (keep bass/kick tight)
-    ep_wet = _apply_clean_room_reverb(ep_buf, sr, mix=float(spec.get("reverb_mix", 0.18)))
-    full = pad_buf + ep_wet + rhythm_buf
+    full = harm_wet + bass_buf + drum_buf
 
-    # Seamless wrap-around fold: overflow tail wraps cleanly into start of loop (zero seam click!)
+    # Seamless wrap-around fold: zero click at loop seam
     loop = full[:n_loop].copy()
     overflow = full[n_loop:]
     ov_n = min(n_loop, overflow.shape[0])
     loop[:ov_n] += overflow[:ov_n]
 
-    # Global acoustic hygiene: 75Hz HPF (avoid road rumble) + gentle 7.5kHz LPF (zero harsh hiss)
-    sos_hp = butter(2, 75.0 / (sr / 2.0), btype="highpass", output="sos")
+    # Acoustic hygiene: 65Hz HPF (clean sub) + 7.2kHz LPF (no harsh sibilance/shaker clash)
+    sos_hp = butter(2, 65.0 / (sr / 2.0), btype="highpass", output="sos")
     sos_lp = butter(2, 7200.0 / (sr / 2.0), btype="lowpass", output="sos")
     for ch in range(2):
         loop[:, ch] = sosfiltfilt(sos_hp, loop[:, ch])
         loop[:, ch] = sosfiltfilt(sos_lp, loop[:, ch])
 
-    # Independent natural tail: resolves cleanly to tonic chord and decays naturally to silence
-    tail_dur_s = float(spec.get("tail_s", 5.5))
+    # Crisp natural resolution tail (lands on tonic downbeat with rhythmic button + clean decay)
+    tail_dur_s = float(spec.get("tail_s", 4.5))
     n_tail = int(round(tail_dur_s * sr))
     tail_buf = np.zeros((n_tail, 2), dtype=np.float64)
     tonic_root, tonic_chord = chords[0]
-    tl, tr = _synth_pad_chord(tonic_chord, min(tail_dur_s - 0.6, 4.2), sr, vel=float(spec.get("pad_vel", 0.52)), lfo_hz=0.18)
+    sl, sr_sig = _synth_chord_stab(tonic_chord, min(2.4, tail_dur_s - 1.0), sr, vel=0.68, brightness=brightness)
+    _add_stereo(tail_buf, 0, sl, sr_sig)
+    tl, tr = _synth_light_pad(tonic_chord, min(3.2, tail_dur_s - 0.8), sr, vel=0.28)
     _add_stereo(tail_buf, 0, tl, tr)
-    tbn = _synth_bass_note(tonic_root, min(tail_dur_s - 1.0, 2.8), sr, vel=float(spec.get("bass_vel", 0.65)))
+    tbn = _synth_driving_bass(tonic_root, min(1.8, tail_dur_s - 1.2), sr, vel=0.78, punch=0.7)
     _add_stereo(tail_buf, 0, tbn, pan=0.0)
+    _add_stereo(tail_buf, 0, kick, pan=0.0)
+    # Bright ascending tonic sparkle on beat 0 -> 0.5 -> 1.0
     for idx, m in enumerate(tonic_chord[:3]):
-        ep = _synth_ep_note(m, min(tail_dur_s - 0.8, 3.8), sr, vel=float(spec.get("ep_vel", 0.45)) * 0.9)
-        _add_stereo(tail_buf, int(round(idx * 0.045 * sr)), ep, pan=-0.3 + 0.3 * idx)
-    if kick_beats:
-        _add_stereo(tail_buf, 0, kick, pan=0.0)
-    tail_buf = _apply_clean_room_reverb(tail_buf, sr, mix=0.24)
-    # Smooth exponential release into true silence on final 1.2s
-    fade_out_n = min(n_tail // 2, int(round(1.2 * sr)))
+        sp = _synth_synth_pluck(m + (12 if idx == 2 else 0), 1.6, sr, vel=0.42, brightness=brightness)
+        _add_stereo(tail_buf, int(round(idx * (beat_s * 0.25) * sr)), sp, pan=-0.35 + 0.35 * idx)
+    tail_buf = _apply_tight_room_reverb(tail_buf, sr, mix=0.22)
+    fade_out_n = min(n_tail // 2, int(round(1.0 * sr)))
     tail_buf[-fade_out_n:, :] *= (0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade_out_n)))[:, None]
     for ch in range(2):
         tail_buf[:, ch] = sosfiltfilt(sos_hp, tail_buf[:, ch])
@@ -323,17 +422,18 @@ def _master_to_wav24(samples: np.ndarray, out_wav: Path, *, target_lufs: float =
         raw = td / "raw.f32"
         pre = td / "pre.wav"
         samples.astype(np.float32, copy=False).tofile(str(raw))
-        # Apply gentle voice-band contour (-3dB @ 1.6kHz) so library tracks sit cleanly beneath speech
         subprocess.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
                 "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", str(raw),
-                "-af", f"equalizer=f=1600:t=q:w=0.85:g={voice_scoop_db:g}",
+                "-af", (
+                    f"equalizer=f=1600:t=q:w=0.85:g={voice_scoop_db:g},"
+                    "acompressor=threshold=-16dB:ratio=2.4:attack=8:release=90:makeup=1.5"
+                ),
                 "-c:a", "pcm_s24le", str(pre),
             ],
             check=True,
         )
-        # Measure pass 1
         meas = subprocess.run(
             [
                 "ffmpeg", "-hide_banner", "-nostdin", "-i", str(pre),
@@ -348,16 +448,16 @@ def _master_to_wav24(samples: np.ndarray, out_wav: Path, *, target_lufs: float =
         info = json.loads(matches[-1].group(0))
         in_i = float(info["input_i"])
         in_tp = float(info["input_tp"])
-        # Constant gain to hit target_lufs while respecting -1.5 dBTP ceiling (preserves loop/tail dynamics!)
+        # Allow transparent limiter to catch up to ~2.5 dB of transient kick peaks so integrated loudness hits -15 LUFS cleanly
         gain_db = target_lufs - in_i
-        if in_tp + gain_db > -1.8:
-            gain_db = -1.8 - in_tp
+        if in_tp + gain_db > 1.0:
+            gain_db = 1.0 - in_tp
         tmp_out = td / "master.wav"
         subprocess.run(
             [
                 "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
                 "-i", str(pre),
-                "-af", f"volume={gain_db:.3f}dB,alimiter=limit=-1.5dB:attack=5:release=50:level=false",
+                "-af", f"volume={gain_db:.3f}dB,alimiter=limit=-1.6dB:attack=5:release=50:level=false",
                 "-ar", str(SR), "-ac", "2", "-c:a", "pcm_s24le",
                 str(tmp_out),
             ],
@@ -369,67 +469,98 @@ def _master_to_wav24(samples: np.ndarray, out_wav: Path, *, target_lufs: float =
 
 LIBRARY_SPECS: list[dict[str, Any]] = [
     {
-        "id": "easy-run-90bpm",
+        "id": "easy-run-118bpm",
         "mood": "easy-run",
-        "title": "晨跑轻律动（90 BPM · D 大调）",
-        "bpm": 90.0,
+        "title": "晨跑轻快律动（118 BPM · D 大调）",
+        "bpm": 118.0,
         "key": "D major",
-        "cycles": 3,
-        "tail_s": 5.5,
-        # Dmaj7 -> Bm7 -> Gmaj7 -> A6
+        "cycles": 4,
+        "tail_s": 4.5,
+        "seed": 11,
+        # Dmaj7 -> Bm7 -> Gmaj7 -> A6 (bright, crisp morning stride)
         "chords": [
             (38, [50, 57, 61, 66]),
             (35, [47, 54, 57, 62]),
             (43, [55, 59, 62, 66]),
             (45, [57, 61, 64, 66]),
         ],
-        "kick_beats": (0.0, 2.0),
-        "pulse_beats": (1.0, 3.0),
-        "bass_beats": (0.0, 2.5),
-        "arp_beats": (0.5, 1.5, 3.0),
-        "kick_vel": 0.45,
-        "pulse_vel": 0.16,
-        "pad_vel": 0.50,
-        "ep_vel": 0.40,
-        "bass_vel": 0.58,
-        "pad_lp_hz": 760.0,
+        "kick_beats": (0.0, 1.0, 2.0, 3.0),
+        "backbeat_beats": (1.0, 3.0),
+        "tick_pattern": (
+            (0.5, True, 0.9), (1.5, True, 0.9), (2.5, True, 0.9), (3.5, True, 1.0),
+            (1.75, False, 0.55), (3.75, False, 0.65),
+        ),
+        "bass_pattern": (
+            (0.0, 0.75, 0, 1.0), (0.75, 0.5, 0, 0.75), (1.5, 0.5, 7, 0.85),
+            (2.0, 0.75, 0, 0.95), (2.75, 0.5, 12, 0.80), (3.5, 0.5, 7, 0.85),
+        ),
+        "stab_pattern": ((0.0, 0.45, 0.95), (1.5, 0.45, 0.85), (2.75, 0.45, 0.80)),
+        "arp_pattern": ((0.5, 1, 0.45, 0.85), (1.0, 2, 0.45, 0.70), (2.0, 3, 0.45, 0.85), (3.0, 2, 0.45, 0.75), (3.5, 3, 0.45, 0.95)),
+        "kick_vel": 0.72,
+        "backbeat_vel": 0.36,
+        "tick_vel": 0.22,
+        "bass_vel": 0.76,
+        "bass_punch": 0.85,
+        "stab_vel": 0.56,
+        "arp_vel": 0.54,
+        "pad_vel": 0.16,
+        "brightness": 0.80,
+        "sidechain_depth": 0.26,
         "voice_scoop_db": -3.5,
     },
     {
-        "id": "deep-talk-114bpm",
+        "id": "deep-talk-122bpm",
         "mood": "deep-talk",
-        "title": "理性思辨铺底（114 BPM · A 多利亚）",
-        "bpm": 114.0,
+        "title": "科技实验室脉动（122 BPM · A 多利亚）",
+        "bpm": 122.0,
         "key": "A dorian",
         "cycles": 4,
-        "tail_s": 5.5,
-        # Am9 -> Fmaj7 -> Dm9 -> Em7 (minimal underscore: weak melody, steady warm bed)
+        "tail_s": 4.5,
+        "seed": 23,
+        # Am9 -> Fmaj7 -> Dm9 -> Em7 (tight tech/lab pulse: energetic forward clock, zero sleepy pad)
         "chords": [
             (45, [57, 60, 64, 71]),
             (41, [53, 57, 60, 64]),
             (38, [50, 53, 57, 64]),
             (40, [52, 55, 59, 62]),
         ],
-        "kick_beats": (),
-        "pulse_beats": (1.0, 3.0),
-        "bass_beats": (0.0,),
-        "arp_beats": (0.0, 2.5),
-        "pulse_vel": 0.12,
-        "pad_vel": 0.56,
-        "ep_vel": 0.28,
-        "bass_vel": 0.52,
-        "pad_lp_hz": 680.0,
+        "kick_beats": (0.0, 1.0, 2.0, 3.0),
+        "backbeat_beats": (1.0, 3.0),
+        "tick_pattern": (
+            (0.25, False, 0.5), (0.5, True, 0.85), (1.25, False, 0.5), (1.5, True, 0.85),
+            (2.25, False, 0.5), (2.5, True, 0.85), (3.25, False, 0.5), (3.5, True, 0.90),
+        ),
+        "bass_pattern": (
+            (0.0, 0.65, 0, 0.95), (1.0, 0.65, 0, 0.80), (1.75, 0.5, 7, 0.85),
+            (2.5, 0.65, 0, 0.90), (3.5, 0.45, 12, 0.75),
+        ),
+        "stab_pattern": ((0.0, 0.35, 0.75), (2.0, 0.35, 0.70)),
+        "arp_pattern": (
+            (0.0, 0, 0.35, 0.70), (0.5, 1, 0.35, 0.80), (1.0, 2, 0.35, 0.72), (1.5, 1, 0.35, 0.78),
+            (2.0, 3, 0.35, 0.82), (2.5, 2, 0.35, 0.74), (3.0, 1, 0.35, 0.72), (3.5, 2, 0.35, 0.85),
+        ),
+        "kick_vel": 0.62,
+        "backbeat_vel": 0.28,
+        "tick_vel": 0.20,
+        "bass_vel": 0.72,
+        "bass_punch": 0.80,
+        "stab_vel": 0.42,
+        "arp_vel": 0.48,
+        "pad_vel": 0.12,
+        "brightness": 0.70,
+        "sidechain_depth": 0.24,
         "voice_scoop_db": -5.0,
     },
     {
-        "id": "interval-race-134bpm",
+        "id": "interval-race-140bpm",
         "mood": "interval-race",
-        "title": "阈值与间歇推进（134 BPM · F 多利亚）",
-        "bpm": 134.0,
+        "title": "阈值与间歇加速（140 BPM · F 多利亚）",
+        "bpm": 140.0,
         "key": "F dorian",
         "cycles": 4,
-        "tail_s": 5.5,
-        # Fm7 -> DbMaj7 -> Eb6 -> Cm7
+        "tail_s": 4.5,
+        "seed": 37,
+        # Fm7 -> DbMaj7 -> Eb6 -> Cm7 (high-drive rolling 16th bass + punchy 4-on-the-floor)
         "chords": [
             (41, [53, 56, 60, 63]),
             (37, [49, 53, 56, 60]),
@@ -437,42 +568,75 @@ LIBRARY_SPECS: list[dict[str, Any]] = [
             (36, [48, 51, 55, 58]),
         ],
         "kick_beats": (0.0, 1.0, 2.0, 3.0),
-        "pulse_beats": (0.5, 1.5, 2.5, 3.5),
-        "bass_beats": (0.0, 1.5, 2.0, 3.0),
-        "arp_beats": (0.0, 1.0, 2.0, 3.0),
-        "kick_vel": 0.62,
-        "pulse_vel": 0.22,
-        "pad_vel": 0.46,
-        "ep_vel": 0.44,
-        "bass_vel": 0.72,
-        "pad_lp_hz": 860.0,
+        "backbeat_beats": (1.0, 3.0),
+        "tick_pattern": (
+            (0.25, False, 0.65), (0.5, True, 1.0), (0.75, False, 0.65),
+            (1.25, False, 0.65), (1.5, True, 1.0), (1.75, False, 0.70),
+            (2.25, False, 0.65), (2.5, True, 1.0), (2.75, False, 0.65),
+            (3.25, False, 0.65), (3.5, True, 1.0), (3.75, True, 0.85),
+        ),
+        "bass_pattern": (
+            (0.0, 0.45, 0, 1.0), (0.5, 0.45, 12, 0.85), (1.0, 0.45, 0, 0.95), (1.5, 0.45, 7, 0.90),
+            (2.0, 0.45, 0, 1.0), (2.5, 0.45, 12, 0.88), (3.0, 0.45, 0, 0.95), (3.5, 0.45, 7, 0.92),
+        ),
+        "stab_pattern": ((0.0, 0.35, 1.0), (0.75, 0.35, 0.85), (1.5, 0.35, 0.90), (2.5, 0.35, 0.90), (3.25, 0.35, 0.85)),
+        "arp_pattern": (
+            (0.0, 0, 0.32, 0.85), (0.5, 2, 0.32, 0.90), (1.0, 3, 0.32, 0.95), (1.5, 1, 0.32, 0.85),
+            (2.0, 2, 0.32, 0.90), (2.5, 3, 0.32, 0.95), (3.0, 1, 0.32, 0.85), (3.5, 3, 0.32, 1.0),
+        ),
+        "kick_vel": 0.86,
+        "backbeat_vel": 0.48,
+        "tick_vel": 0.28,
+        "bass_vel": 0.84,
+        "bass_punch": 1.00,
+        "stab_vel": 0.62,
+        "arp_vel": 0.62,
+        "pad_vel": 0.14,
+        "brightness": 0.92,
+        "sidechain_depth": 0.36,
         "voice_scoop_db": -3.0,
     },
     {
-        "id": "outro-uplift-96bpm",
+        "id": "outro-uplift-120bpm",
         "mood": "outro-uplift",
-        "title": "停表复盘收束（96 BPM · G 大调）",
-        "bpm": 96.0,
+        "title": "达标明快收束（120 BPM · G 大调）",
+        "bpm": 120.0,
         "key": "G major",
-        "cycles": 3,
-        "tail_s": 6.0,
-        # Gmaj7 -> Em9 -> Cmaj7 -> D6
+        "cycles": 4,
+        "tail_s": 4.8,
+        "seed": 53,
+        # Gmaj7 -> Em9 -> Cmaj7 -> D6 (upbeat, crisp finish-line groove)
         "chords": [
             (43, [55, 59, 62, 66]),
             (40, [52, 55, 59, 66]),
             (36, [48, 52, 55, 59]),
             (38, [50, 54, 57, 59]),
         ],
-        "kick_beats": (0.0, 2.5),
-        "pulse_beats": (1.0, 3.0),
-        "bass_beats": (0.0, 2.0),
-        "arp_beats": (0.0, 1.0, 2.0, 3.5),
-        "kick_vel": 0.36,
-        "pulse_vel": 0.14,
-        "pad_vel": 0.56,
-        "ep_vel": 0.46,
-        "bass_vel": 0.55,
-        "pad_lp_hz": 820.0,
+        "kick_beats": (0.0, 1.0, 2.0, 3.0),
+        "backbeat_beats": (1.0, 3.0),
+        "tick_pattern": (
+            (0.5, True, 0.95), (1.5, True, 0.95), (2.5, True, 0.95), (3.5, True, 1.0),
+            (0.75, False, 0.55), (2.75, False, 0.60),
+        ),
+        "bass_pattern": (
+            (0.0, 0.65, 0, 1.0), (0.75, 0.45, 12, 0.82), (1.5, 0.5, 7, 0.88),
+            (2.0, 0.65, 0, 0.95), (2.75, 0.45, 7, 0.85), (3.5, 0.45, 12, 0.90),
+        ),
+        "stab_pattern": ((0.0, 0.45, 0.95), (1.5, 0.45, 0.90), (2.5, 0.45, 0.85), (3.5, 0.40, 0.88)),
+        "arp_pattern": (
+            (0.0, 0, 0.42, 0.80), (0.5, 2, 0.42, 0.90), (1.0, 3, 0.42, 0.85),
+            (2.0, 1, 0.42, 0.82), (2.5, 2, 0.42, 0.92), (3.0, 3, 0.42, 0.95), (3.5, 2, 0.42, 0.88),
+        ),
+        "kick_vel": 0.74,
+        "backbeat_vel": 0.40,
+        "tick_vel": 0.24,
+        "bass_vel": 0.78,
+        "bass_punch": 0.90,
+        "stab_vel": 0.60,
+        "arp_vel": 0.58,
+        "pad_vel": 0.18,
+        "brightness": 0.88,
+        "sidechain_depth": 0.30,
         "voice_scoop_db": -3.5,
     },
 ]
@@ -574,7 +738,6 @@ def generate_library(bgm_dir: Path, *, force: bool = False) -> Path:
         "notes": "零版权原创器乐曲库（可随时替换为同规格 48kHz/24-bit WAV 并更新此清单）。",
         "tracks": manifest_tracks,
     }
-    manifest_path = bgm_dir / MANIFEST_NAME
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"[manifest] {manifest_path} ({len(manifest_tracks)} tracks)")
     return manifest_path
