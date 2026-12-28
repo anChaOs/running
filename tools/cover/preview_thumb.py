@@ -35,6 +35,24 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def _ratio_tag(w: int, h: int) -> str:
+    ratio = w / h
+    for target, name in ((16 / 9, "16:9"), (4 / 3, "4:3"), (3 / 4, "3:4"), (9 / 16, "9:16"), (1.0, "1:1")):
+        if abs(ratio - target) < 0.03:
+            return name
+    return f"{ratio:.2f}"
+
+
+def _fit_label(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont | ImageFont.ImageFont, max_w: int) -> str:
+    bb = draw.textbbox((0, 0), text, font=font)
+    if (bb[2] - bb[0]) <= max_w:
+        return text
+    cur = text
+    while cur and draw.textbbox((0, 0), cur + "…", font=font)[2] > max_w:
+        cur = cur[:-1]
+    return (cur + "…") if cur else "…"
+
+
 def render_thumb_tile(
     path: Path,
     *,
@@ -87,11 +105,17 @@ def render_thumb_tile(
     composed = Image.alpha_composite(thumb, overlay).convert("RGB")
     tile = Image.new("RGB", (thumb_w, thumb_h + HEADER_H), CARD_BG)
     td = ImageDraw.Draw(tile)
-    ratio = orig_w / orig_h
-    label = f"{path.name}  ({orig_w}x{orig_h}, {ratio:.2f})"
-    if len(label) > 42:
-        label = path.name[:24] + "… " + f"({orig_w}x{orig_h})"
-    td.text((8, 9), label, font=_load_font(12), fill=(235, 238, 244))
+    lbl_font = _load_font(12)
+    meta = f"({_ratio_tag(orig_w, orig_h)} · {orig_w}×{orig_h})"
+    meta_w = int(td.textbbox((0, 0), meta, font=lbl_font)[2])
+    stem_max = thumb_w - 20 - meta_w
+    if stem_max >= 36:
+        stem = _fit_label(td, path.stem, lbl_font, stem_max)
+        td.text((8, 9), stem, font=lbl_font, fill=(235, 238, 244))
+        td.text((thumb_w - 8 - meta_w, 9), meta, font=lbl_font, fill=(176, 184, 198))
+    else:
+        stem = _fit_label(td, path.stem, lbl_font, max(24, thumb_w - 16))
+        td.text((8, 9), stem, font=lbl_font, fill=(235, 238, 244))
     tile.paste(composed, (0, HEADER_H))
     return tile
 
@@ -107,12 +131,28 @@ def build_thumb_sheet(
 ) -> Path:
     if not images:
         raise ValueError("at least one cover image is required")
-    tiles = [
-        render_thumb_tile(p, thumb_w=thumb_w, duration_badge=duration_badge, show_guides=show_guides)
-        for p in images
-    ]
-    n_cols = max(1, min(cols, len(tiles)))
-    rows = [tiles[i : i + n_cols] for i in range(0, len(tiles), n_cols)]
+    # 横图与竖图分别切行（同向保持传入顺序），避免 16:9 与 3:4 同行导致大片空白
+    landscapes: list[Image.Image] = []
+    portraits: list[Image.Image] = []
+    for p in images:
+        tile = render_thumb_tile(p, thumb_w=thumb_w, duration_badge=duration_badge, show_guides=show_guides)
+        if (tile.height - HEADER_H) > thumb_w:
+            portraits.append(tile)
+        else:
+            landscapes.append(tile)
+
+    # 当横图或竖图任一组 >= 2 张时按方向分别切行，避免 16:9 与 3:4 同行留白；
+    # 若每组都至多 1 张（例如 1 横 + 1 竖两张对比），保留并排展示。
+    if max(len(landscapes), len(portraits)) >= 2:
+        n_cols = max(1, min(cols, max(len(landscapes), len(portraits))))
+        rows: list[list[Image.Image]] = []
+        for group in (landscapes, portraits):
+            for i in range(0, len(group), n_cols):
+                rows.append(group[i : i + n_cols])
+    else:
+        tiles = landscapes + portraits
+        n_cols = max(1, min(cols, len(tiles)))
+        rows = [tiles[i : i + n_cols] for i in range(0, len(tiles), n_cols)]
     row_heights = [max(t.height for t in row) for row in rows]
     sheet_w = PAD + n_cols * (thumb_w + PAD)
     sheet_h = PAD + sum(h + PAD for h in row_heights)
@@ -125,7 +165,10 @@ def build_thumb_sheet(
             x += thumb_w + PAD
         y += rh + PAD
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out_path, quality=92)
+    if out_path.suffix.lower() in {".jpg", ".jpeg"}:
+        sheet.save(out_path, quality=92, subsampling=0)
+    else:
+        sheet.save(out_path)
     return out_path
 
 

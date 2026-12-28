@@ -291,6 +291,79 @@ def test_multi_templates_render_validate_and_fold_long_intervals() -> None:
             raise AssertionError("unknown template should raise ValueError")
 
 
+def test_interval_pyramid_bars_and_all_done_mode() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        spec_path = root / "pyramid.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "cards": [
+                        {
+                            "stem": "pyr-set3",
+                            "template": "interval",
+                            "title": "倒金字塔间歇",
+                            "active_idx": 2,
+                            "steps": [
+                                {"label": "4K", "target": "4'02\"–4'06\"", "actual": "4'06\"", "phase": "阈值耐力", "hr": "目标心率 176–182 bpm", "accent": [232, 196, 142]},
+                                {"label": "3K", "target": "3'57\"–4'01\"", "actual": "4'01\"", "phase": "真实阈值", "hr": "目标心率 180–185 bpm", "accent": [244, 184, 92]},
+                                {"label": "2K", "target": "3'52\"–3'56\"", "phase": "高心肺", "hr": "目标心率 183–187 bpm", "accent": [245, 138, 75]},
+                                {"label": "1K", "target": "3'40\"–3'45\"", "phase": "冲刺收尾", "hr": "最后一组 · 全力收尾", "accent": [255, 98, 66]},
+                            ],
+                        },
+                        {
+                            "stem": "pyr-done",
+                            "template": "interval",
+                            "title": "倒金字塔间歇",
+                            "steps": [
+                                {"label": "4K", "actual": "4'06\"", "state": "done"},
+                                {"label": "3K", "actual": "4'01\"", "state": "done"},
+                                {"label": "2K", "actual": "3'53\"", "state": "done"},
+                                {"label": "1K", "actual": "3'37\"", "state": "done", "hr": "最后一组 · 全力收尾"},
+                            ],
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res = rc.render_from_spec(spec_path, root, static_only=True)
+        assert res["count"] == 2
+        cards = json.loads(spec_path.read_text(encoding="utf-8"))["cards"]
+        steps0 = rc._normalize_interval_steps(cards[0])
+        # 自动从 4K/3K/2K/1K 推导出 1.0 / 0.75 / 0.50 / 0.25 比例
+        ratios = [round(float(s["ratio"]), 2) for s in steps0]
+        assert ratios == [1.0, 0.75, 0.5, 0.25], ratios
+        assert rc._interval_uses_bars(cards[0], steps0) is True
+        cx, cy, cw = rc.resolve_card_box(cards[0])
+        assert rc.validate_card_safe_zone(cards[0], cx, cy, cw) == []
+        # 全完成态含绿色徽章/进度条像素
+        with Image.open(root / "static" / "pyr-done.png") as im:
+            raw = im.tobytes()
+            green_px = sum(1 for i in range(0, len(raw), 4) if raw[i + 3] > 200 and raw[i + 1] > raw[i] + 25)
+            assert green_px > 4000, green_px
+
+        # 边界保护：interval bars 过窄(<420)拦截；全 todo、0K、混量纲(4K+10min)、超长文案均安全渲染不崩
+        narrow_bar = rc.validate_card_safe_zone(cards[0], 1080, 250, 360)
+        assert any("过窄" in m for m in narrow_bar), narrow_bar
+        edge_spec = {
+            "stem": "edge-bar",
+            "template": "interval",
+            "title": "极长标题测试倒金字塔混合课表",
+            "steps": [
+                {"label": "0K", "target": "1'30\"", "phase": "非常长非常长的阶段标题测试", "hr": "非常长非常长的心率区间说明测试"},
+                {"label": "10min", "target": "3'50\"–4'10\""},
+                {"label": "第3组超长标签测试", "actual": "4'06\"/km"},
+            ],
+        }
+        # 混量纲(0K + 10min + 中文)统一等宽 1.0，不把 0K 或秒数与米数混比
+        norm_edge = rc._normalize_interval_steps(edge_spec)
+        assert all(abs(float(s["ratio"]) - 1.0) < 1e-6 for s in norm_edge), norm_edge
+        assert rc._interval_focus_step(norm_edge) == (None, False)
+        assert rc.draw_card(edge_spec).size == (rc.W, rc.H)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

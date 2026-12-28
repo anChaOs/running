@@ -84,17 +84,72 @@ def _stage_extra_sig(stage: StageSpec, ctx: AudioContext) -> str:
     if stage.name == "de_event":
         return f"words={ctx.words_sig}"
     if stage.name == "sfx":
-        return f"seams={ctx.whoosh_seam_frames()}"
+        parts = [f"seams={ctx.whoosh_seam_frames()}"]
+        if bool(stage.params.get("card_sfx_enabled", True)):
+            cues = ctx.card_cue_times_s()
+            if cues:
+                parts.append(f"cards={cues}")
+                parts.append(f"words={ctx.words_sig}")
+                custom_pop = stage.params.get("card_sfx_path")
+                pop_p = Path(str(custom_pop)).expanduser().resolve() if custom_pop else getattr(ctx, "card_sfx_path", None)
+                if pop_p is not None and pop_p.is_file():
+                    st = pop_p.stat()
+                    parts.append(f"pop={st.st_size}:{st.st_mtime_ns}")
+        return "|".join(parts)
     if stage.name == "bgm":
+        parts = []
+        segs = stage.params.get("segments")
+        if isinstance(segs, list) and segs:
+            for seg in segs:
+                for key in ("path", "tail_path"):
+                    sp = seg.get(key)
+                    if sp and Path(str(sp)).is_file():
+                        st = Path(str(sp)).stat()
+                        parts.append(f"{key}={Path(str(sp)).name}:{st.st_size}:{st.st_mtime_ns}")
+            parts.append(f"words={ctx.words_sig}")
+            return "|".join(parts)
         p = stage.params.get("path")
-        parts: list[str] = []
         if p and Path(str(p)).is_file():
             st = Path(str(p)).stat()
-            parts.append(f"bgm={st.st_size}:{int(st.st_mtime)}")
+            parts.append(f"bgm={st.st_size}:{st.st_mtime_ns}")
         if stage.params.get("start_s") is not None:
             parts.append(f"words={ctx.words_sig}")
         return "|".join(parts)
     return ""
+
+
+def _spec_extra_sigs(spec: AudioPipelineSpec, ctx: AudioContext) -> dict[str, str]:
+    """Collect extra input signatures (overlays/card SFX/BGM assets) for all enabled stages."""
+    return {
+        st.name: _stage_extra_sig(st, ctx)
+        for st in spec.stages
+        if st.enabled
+    }
+
+
+def resolve_bgm_segments(
+    media_dir: Path | str,
+    *,
+    table: dict[str, Any] | None = None,
+    bgm_plan: Path | str | None = None,
+    bgm_auto: str | None = None,
+    bgm_dir: Path | str | None = None,
+    no_bgm: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Resolve optional multi-segment BGM plan from --bgm-plan or --bgm-auto recipe."""
+    if no_bgm:
+        return None
+    if bgm_plan is not None and bgm_auto is not None:
+        raise ValueError("Cannot specify both --bgm-plan and --bgm-auto; choose one")
+    if bgm_plan is None and bgm_auto is None:
+        return None
+    from audio import bgm_library
+
+    if bgm_plan is not None:
+        return bgm_library.resolve_bgm_plan(bgm_plan, bgm_dir=bgm_dir)
+    md = Path(media_dir).expanduser().resolve()
+    tbl = table if table is not None else edl.load_media(md)
+    return bgm_library.build_chapter_bgm_plan(tbl, recipe=str(bgm_auto), bgm_dir=bgm_dir)
 
 
 def _read_manifest(media_dir: Path) -> dict[str, Any] | None:
@@ -114,6 +169,17 @@ def recorded_profile(media_dir: Path | str) -> str | None:
         return None
     prof = manifest.get("profile")
     return str(prof) if prof else None
+
+
+def recorded_spec(media_dir: Path | str) -> AudioPipelineSpec | None:
+    """Return the full AudioPipelineSpec recorded in logs/audio-pipeline.json (e.g. preserving BGM/SFX flags)."""
+    manifest = _read_manifest(Path(media_dir).expanduser().resolve())
+    if not manifest or not isinstance(manifest.get("spec"), dict):
+        return None
+    try:
+        return AudioPipelineSpec.from_dict(manifest["spec"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 @contextmanager
@@ -160,6 +226,7 @@ def final_audio_reusable(
         manifest.get("program_sig") == ctx.program_sig
         and manifest.get("words_sig") == ctx.words_sig
         and manifest.get("spec_hash") == spec.config_hash()
+        and manifest.get("stage_extra_sigs") == _spec_extra_sigs(spec, ctx)
     )
 
 
@@ -219,6 +286,7 @@ def _format_manifest(
         "spec_hash": spec.config_hash(),
         "program_sig": ctx.program_sig,
         "words_sig": ctx.words_sig,
+        "stage_extra_sigs": _spec_extra_sigs(spec, ctx),
         "words_path": str(ctx.words_path) if ctx.words_path else None,
         "output": str(output_path),
         "spec": spec.to_dict(),
@@ -453,6 +521,10 @@ def _print_run(run: PipelineRun) -> None:
                 f" affected={st.metrics.get('affected_s', 0)}s"
                 f" ({st.metrics.get('affected_ratio', 0)*100:.1f}%)"
             )
+        elif st.name == "sfx" and ("whoosh_count" in st.metrics or "card_sfx_count" in st.metrics):
+            extra = f" whoosh={st.metrics.get('whoosh_count', 0)} cards={st.metrics.get('card_sfx_count', 0)}"
+        elif st.name == "bgm" and st.metrics.get("mode") == "multi-segment":
+            extra = f" segments={st.metrics.get('segment_count', 0)}"
         elif st.name == "loudnorm" and "output_i" in st.metrics:
             extra = f" I={st.metrics['output_i']} TP={st.metrics.get('output_tp')} LRA={st.metrics.get('output_lra')}"
         print(f"  - {st.name:12s} [{tag}]{extra}")
@@ -469,11 +541,21 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--profile", default=None, help="Audio profile from tools/export-spec.json")
         sp.add_argument("--no-denoise", action="store_true")
         sp.add_argument("--no-de-sniffle", action="store_true")
+        sp.add_argument("--no-card-sfx", action="store_true", help="Disable subtle UI pop on graphic card entries")
         sp.add_argument("--atten-lim-db", type=float, default=None)
-        sp.add_argument("--bgm", default=None, help="Optional AI BGM file path")
+        sp.add_argument("--no-bgm", action="store_true", help="Force disable all BGM (overrides --bgm/--bgm-plan/--bgm-auto)")
+        sp.add_argument("--bgm", default=None, help="Optional single AI BGM file path")
         sp.add_argument("--bgm-lufs", type=float, default=None)
         sp.add_argument("--bgm-start", type=float, default=None, help="Place BGM once at program timestamp (sec), no loop/fade")
         sp.add_argument("--bgm-duck-db", type=float, default=None, help="Voice ducking dB during segment BGM (default -8)")
+        sp.add_argument("--bgm-plan", default=None, help="Multi-segment BGM JSON plan path")
+        sp.add_argument(
+            "--bgm-auto",
+            choices=("story", "steady", "interval"),
+            default=None,
+            help="Auto-build chapter BGM plan from logs/program.json using .bgm/manifest.json",
+        )
+        sp.add_argument("--bgm-dir", default=None, help="Override BGM library dir (default ~/Movies/running-content/.bgm)")
         sp.add_argument("--force", action="store_true")
         sp.add_argument("--dry-run", action="store_true")
 
@@ -531,15 +613,25 @@ def main(argv: list[str] | None = None) -> int:
             print(p)
         return 0
 
+    bgm_segments = resolve_bgm_segments(
+        args.media_dir,
+        bgm_plan=args.bgm_plan,
+        bgm_auto=args.bgm_auto,
+        bgm_dir=args.bgm_dir,
+        no_bgm=args.no_bgm,
+    )
     spec = load_audio_spec(
         args.profile,
         no_denoise=args.no_denoise,
         no_de_sniffle=args.no_de_sniffle,
+        no_card_sfx=args.no_card_sfx,
+        no_bgm=args.no_bgm,
         atten_lim_db=args.atten_lim_db,
         bgm_path=args.bgm,
         bgm_lufs=args.bgm_lufs,
         bgm_start_s=args.bgm_start,
         bgm_duck_db=args.bgm_duck_db,
+        bgm_segments=bgm_segments,
     )
     if args.cmd == "prep":
         run = run_prep(args.media_dir, spec, force=args.force, dry_run=args.dry_run)

@@ -480,6 +480,9 @@ def add_overlay(table: dict, overlay: dict, *, expect_duration_s: float | None =
     hold_last = overlay.get("hold_last")
     if hold_last is not None and not isinstance(hold_last, bool):
         raise ValueError("overlay hold_last must be a boolean")
+    sfx = overlay.get("sfx")
+    if sfx is not None and not isinstance(sfx, bool):
+        raise ValueError("overlay sfx must be a boolean")
     for key in ("x", "y", "width", "opacity", "role"):
         if overlay.get(key) is not None:
             row[key] = overlay[key]
@@ -489,6 +492,8 @@ def add_overlay(table: dict, overlay: dict, *, expect_duration_s: float | None =
         row["fade_out"] = fo_val
     if hold_last:
         row["hold_last"] = True
+    if sfx is not None:
+        row["sfx"] = sfx
     overlays = [ov for ov in table.get("overlays", []) if ov.get("asset") != row["asset"]]
     overlays.append(row)
     table["overlays"] = overlays

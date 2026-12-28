@@ -11,17 +11,19 @@
 静态预览拼图（preview/cards-preview.jpg）与短入场透明 .mov（qtrle + hold_last + --register）。
 
 JSON 规格速查（<media-dir>/overlays/cards.json，顶层可写 total_categories / card_x / card_y / card_w）：
-  公共字段：stem, template("list"|"compare"|"callout"|"interval"), start_s, end_s, badge?, accent?, card_x?, card_y?, card_w?
+  公共字段：stem, template("list"|"compare"|"callout"|"interval"), start_s, end_s, badge?, accent?, card_x?, card_y?, card_w?, sfx?(bool)
   - list     : title, cat_idx?, rows: [{title, sub?}]
   - compare  : title, left: {label, accent?, points: [str|{title, sub?}]}, right: {...}
   - callout  : metric, unit?, headline, note?
-  - interval : title, subtitle?, active_idx?, steps: [{label, target?, detail?, state?("done"|"active"|"todo")}]
+  - interval : title, subtitle?, style?("bars"|"list"), hero?, phase?, pill_unit?, active_idx?,
+               steps: [{label, target?, actual?, phase?, hr?, detail?, ratio?, accent?, state?("done"|"active"|"todo")}]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -70,10 +72,16 @@ SAND_LIGHT = (246, 239, 228)  # #F6EFE4
 SAND_MID = (232, 201, 164)    # #E8C9A4
 SAND_DIM = (182, 154, 126)
 WHITE = (255, 255, 255)
+DARK_INK = (38, 22, 12)
 DEFAULT_ACCENT = (232, 196, 142)
 COMPARE_LEFT_ACCENT = (154, 214, 152)
 COMPARE_RIGHT_ACCENT = (240, 156, 124)
 DONE_ACCENT = (164, 212, 160)
+DONE_GREEN = (118, 198, 146)
+DONE_CHECK = (30, 52, 36)
+DONE_PACE_COL = (214, 244, 222)
+EMPTY_FILL = (42, 26, 17)
+EMPTY_STROKE = (150, 122, 98)
 
 HEADER_H = 112
 ROW_H = 70
@@ -187,21 +195,80 @@ def _normalize_compare_points(raw_points: object) -> list[dict[str, str]]:
     return out
 
 
-def _normalize_interval_steps(card_spec: dict) -> list[dict[str, str]]:
+_DIST_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(km|k|m|min|分钟|公里|米)?\s*$", re.IGNORECASE)
+_PACE_VAL_RE = re.compile(r"^\s*[2-9]['’]\d{2}")
+
+
+def _truncate_text(text: str, size: int, max_w: int) -> str:
+    s = str(text or "").strip()
+    if not s or max_w <= 0:
+        return ""
+    if _text_w(s, size) <= max_w:
+        return s
+    cur = s
+    while cur and _text_w(cur + "…", size) > max_w:
+        cur = cur[:-1]
+    return (cur + "…") if cur else "…"
+
+
+def _contrast_text(rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+    return DARK_INK if lum > 172 else WHITE
+
+
+def _parse_step_magnitude(label: str) -> tuple[str, float] | None:
+    """解析 (量纲类型, 数值)，仅接受正值；避免距离与时长混比或 0 值画满宽。"""
+    m = _DIST_RE.match(label)
+    if not m:
+        return None
+    val = float(m.group(1))
+    if val <= 0:
+        return None
+    unit = (m.group(2) or "").lower()
+    if unit in {"km", "k", "公里"}:
+        return ("dist", val * 1000.0)
+    if unit in {"m", "米"}:
+        return ("dist", val)
+    if unit in {"min", "分钟"}:
+        return ("time", val * 60.0)
+    return ("raw", val)
+
+
+def _split_hero_label(label: str) -> tuple[str, str]:
+    m = _DIST_RE.match(label)
+    if not m:
+        return label.strip(), ""
+    num = m.group(1)
+    unit = (m.group(2) or "").strip()
+    unit_norm = {"k": "km", "K": "km", "公里": "km", "米": "m"}.get(unit, unit.lower())
+    return num, unit_norm
+
+
+def _normalize_interval_steps(card_spec: dict) -> list[dict[str, object]]:
     raw_steps = list(card_spec.get("steps") or [])
     active_idx = card_spec.get("active_idx")
-    out: list[dict[str, str]] = []
+    out: list[dict[str, object]] = []
     for idx, step in enumerate(raw_steps):
         if isinstance(step, dict):
             state = str(step.get("state") or "").strip().lower()
             label = str(step.get("label") or f"第{idx + 1}组")
             target = str(step.get("target") or "")
             detail = str(step.get("detail") or "")
+            actual = str(step.get("actual") or "")
+            phase = str(step.get("phase") or "")
+            hr = str(step.get("hr") or "")
+            ratio = step.get("ratio")
+            accent = step.get("accent")
         else:
             state = ""
             label = str(step)
             target = ""
             detail = ""
+            actual = ""
+            phase = ""
+            hr = ""
+            ratio = None
+            accent = None
         if state not in {"done", "active", "todo"}:
             if active_idx is None:
                 state = "todo"
@@ -211,11 +278,77 @@ def _normalize_interval_steps(card_spec: dict) -> list[dict[str, str]]:
                 state = "active"
             else:
                 state = "todo"
-        out.append({"label": label, "target": target, "detail": detail, "state": state})
+        out.append(
+            {
+                "label": label,
+                "target": target,
+                "detail": detail,
+                "actual": actual,
+                "phase": phase,
+                "hr": hr,
+                "ratio": float(ratio) if ratio is not None else None,
+                "accent": accent,
+                "state": state,
+            }
+        )
+    # 推导相对条宽比例：显式 ratio > 同量纲 label 距离/时长推算 > 默认全等宽 1.0
+    parsed_mags = [_parse_step_magnitude(str(s["label"])) for s in out]
+    same_kind = (
+        bool(parsed_mags)
+        and all(pm is not None for pm in parsed_mags)
+        and len({pm[0] for pm in parsed_mags if pm is not None}) == 1
+    )
+    max_mag = max((pm[1] for pm in parsed_mags if pm is not None), default=None) if same_kind else None
+    for step, pm in zip(out, parsed_mags):
+        if step["ratio"] is not None:
+            step["ratio"] = max(0.15, min(1.0, float(step["ratio"])))
+        elif max_mag and pm is not None:
+            step["ratio"] = max(0.18, min(1.0, pm[1] / max_mag))
+        else:
+            step["ratio"] = 1.0
     return out
 
 
-def _visible_interval_indices(steps: list[dict[str, str]]) -> list[int]:
+def _interval_uses_bars(card_spec: dict, steps: list[dict[str, object]]) -> bool:
+    if not steps:
+        return False
+    style = str(card_spec.get("style") or "").strip().lower()
+    if style == "list":
+        return False
+    if style == "bars":
+        return len(steps) <= INTERVAL_MAX_VISIBLE
+    return len(steps) <= INTERVAL_MAX_VISIBLE
+
+
+def _interval_focus_step(steps: list[dict[str, object]]) -> tuple[int | None, bool]:
+    """返回 (焦点组索引, 是否全部完成)。全部 todo 时返回 (None, False)。"""
+    if not steps:
+        return None, False
+    active = next((i for i, s in enumerate(steps) if s["state"] == "active"), None)
+    if active is not None:
+        return active, False
+    all_done = all(s["state"] == "done" for s in steps)
+    if all_done:
+        return len(steps) - 1, True
+    done_indices = [i for i, s in enumerate(steps) if s["state"] == "done"]
+    if done_indices:
+        return done_indices[-1], False
+    return None, False
+
+
+def _interval_pill_content(card_spec: dict, focus: dict[str, object] | None, all_done: bool) -> tuple[str, str]:
+    if focus is None:
+        return "", ""
+    if all_done and focus["actual"]:
+        return "实跑均配", str(focus["actual"])
+    if focus["target"]:
+        return "目标配速", str(focus["target"])
+    if focus["actual"]:
+        return "实跑均配", str(focus["actual"])
+    return "", ""
+
+
+def _visible_interval_indices(steps: list[dict[str, object]]) -> list[int]:
     n = len(steps)
     if n <= INTERVAL_MAX_VISIBLE:
         return list(range(n))
@@ -271,6 +404,17 @@ def card_spec_height(card_spec: dict, card_w: int = DEFAULT_CARD_W, reveal_p: fl
         return h + BOTTOM_PAD
     # interval
     steps = _normalize_interval_steps(card_spec)
+    if _interval_uses_bars(card_spec, steps):
+        focus_idx, all_done = _interval_focus_step(steps)
+        focus = steps[focus_idx] if focus_idx is not None else None
+        _plbl, pval = _interval_pill_content(card_spec, focus, all_done)
+        h = 62  # header row
+        if focus is not None:
+            h += 92  # hero row
+        if pval:
+            h += 68  # target/actual pace pill
+        h += len(steps) * 34 + 26
+        return h
     vis = _visible_interval_indices(steps)
     subtitle = str(card_spec.get("subtitle") or "")
     header_h = 106 if subtitle else 86
@@ -311,7 +455,8 @@ def validate_safe_zone(
 
 def validate_card_safe_zone(card_spec: dict, card_x: int, card_y: int, card_w: int) -> list[str]:
     tpl = card_template(card_spec)
-    min_w = 420 if tpl == "compare" else 320
+    is_bars = tpl == "interval" and _interval_uses_bars(card_spec, _normalize_interval_steps(card_spec))
+    min_w = 420 if (tpl == "compare" or is_bars) else 320
     problems: list[str] = []
     if card_w < min_w:
         problems.append(f"card_w={card_w} < {min_w}（{tpl} 模板过窄会导致排版挤压）")
@@ -361,10 +506,16 @@ def _check_card_text_fit(
     elif tpl == "interval" and not badge_text:
         steps = _normalize_interval_steps(card_spec)
         if steps:
-            done_n = sum(1 for s in steps if s["state"] == "done")
-            cur_n = next((i + 1 for i, s in enumerate(steps) if s["state"] == "active"), done_n)
-            badge_text = f"{cur_n} / {len(steps)}"
-    badge_w = (_text_w(badge_text, 15) + 36) if badge_text else 0
+            if _interval_uses_bars(card_spec, steps):
+                focus_idx, all_done = _interval_focus_step(steps)
+                badge_text = "ALL DONE" if all_done else ("READY" if focus_idx is None else f"SET {focus_idx + 1} / {len(steps)}")
+            else:
+                done_n = sum(1 for s in steps if s["state"] == "done")
+                cur_n = next((i + 1 for i, s in enumerate(steps) if s["state"] == "active"), done_n)
+                badge_text = f"{cur_n} / {len(steps)}"
+    is_interval_bars = tpl == "interval" and _interval_uses_bars(card_spec, _normalize_interval_steps(card_spec))
+    badge_font_sz = 16 if is_interval_bars else 15
+    badge_w = (_text_w(badge_text, badge_font_sz) + (40 if is_interval_bars else 36)) if badge_text else 0
 
     if tpl == "callout":
         metric = str(card_spec.get("metric") or "")
@@ -374,7 +525,7 @@ def _check_card_text_fit(
             warnings.append(f"{stem}: 指标「{metric} {unit}」偏宽，可能挤近右上角标")
         return warnings
 
-    title_size = 42 if tpl == "list" else (34 if tpl == "compare" else 32)
+    title_size = 42 if tpl == "list" else (34 if tpl == "compare" else (21 if is_interval_bars else 32))
     title_avail = card_w - 48 - 24 - badge_w
     if _text_w(str(card_spec.get("title") or ""), title_size) > title_avail:
         warnings.append(f"{stem}: 标题「{card_spec.get('title')}」可能撞到右上角标或右缘（建议精简标题或加宽 card_w）")
@@ -396,17 +547,39 @@ def _check_card_text_fit(
             if _text_w(lbl, 21) > col_w:
                 warnings.append(f"{stem} {side_key} 栏标题超宽：「{lbl}」")
     elif tpl == "interval":
+        steps = _normalize_interval_steps(card_spec)
+        if str(card_spec.get("style") or "").strip().lower() == "bars" and len(steps) > INTERVAL_MAX_VISIBLE:
+            warnings.append(f"{stem}: 组数 {len(steps)} 超过 {INTERVAL_MAX_VISIBLE}，bars 样式自动回退折叠列表模式")
+        if _interval_uses_bars(card_spec, steps):
+            for idx, st in enumerate(steps, 1):
+                if _text_w(str(st["label"]), 16) > 84:
+                    warnings.append(f"{stem} 第 {idx} 组标签「{st['label']}」偏宽，绘制时将自动截断（建议如 4K / 1000m）")
+                if st["actual"] and _text_w(str(st["actual"]), 17) > 96:
+                    warnings.append(f"{stem} 第 {idx} 组实跑配速「{st['actual']}」偏宽，可能压缩进度条")
+            focus_idx, all_done = _interval_focus_step(steps)
+            if focus_idx is not None:
+                focus = steps[focus_idx]
+                phase_text = "全部达标" if all_done else str(focus["phase"] or card_spec.get("phase") or "")
+                hr_text = str(focus["hr"] or focus["detail"] or card_spec.get("subtitle") or "")
+                if phase_text and _text_w(phase_text, 24) > card_w * 0.50:
+                    warnings.append(f"{stem}: 阶段名「{phase_text}」偏宽，将按可用区截断")
+                if hr_text and _text_w(hr_text, 15) > card_w * 0.55:
+                    warnings.append(f"{stem}: 心率/说明「{hr_text}」偏宽，将按可用区截断")
+                _plbl, pval = _interval_pill_content(card_spec, focus, all_done)
+                if pval and _text_w(pval, 24) > card_w - 190:
+                    warnings.append(f"{stem}: 胶囊配速「{pval}」偏宽，将缩小字号/截断")
+            return warnings
         subtitle = str(card_spec.get("subtitle") or "")
         if subtitle and _text_w(subtitle, 15) > card_w - 72:
             warnings.append(f"{stem}: 副标题超宽：「{subtitle}」")
         row_inner = card_w - 52 - 50 - 18
-        for idx, st in enumerate(_normalize_interval_steps(card_spec), 1):
+        for idx, st in enumerate(steps, 1):
             is_active = st["state"] == "active"
-            lbl_w = _text_w(st["label"], 19 if is_active else 17)
-            tgt_w = _text_w(st["target"], 17 if is_active else 15) if st["target"] else 0
+            lbl_w = _text_w(str(st["label"]), 19 if is_active else 17)
+            tgt_w = _text_w(str(st["target"]), 17 if is_active else 15) if st["target"] else 0
             if lbl_w + tgt_w + (16 if tgt_w else 0) > row_inner:
                 warnings.append(f"{stem} 第 {idx} 组标签与配速过宽：「{st['label']} / {st['target']}」")
-            if is_active and st["detail"] and _text_w(st["detail"], 13) > row_inner:
+            if is_active and st["detail"] and _text_w(str(st["detail"]), 13) > row_inner:
                 warnings.append(f"{stem} 第 {idx} 组详情超宽：「{st['detail']}」")
     return warnings
 
@@ -614,6 +787,306 @@ def _draw_callout_body(
             cur_y += 21 * scale
 
 
+def _draw_check_badge(
+    d: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    r: float,
+    alpha: float,
+    scale: int,
+    circle_rgb: tuple[int, int, int] = DONE_GREEN,
+) -> None:
+    if alpha <= 0.01 or r <= 0.5:
+        return
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=rgba(circle_rgb, alpha))
+    k = r / (9 * scale)
+    d.line(
+        [
+            (cx - 4.0 * scale * k, cy),
+            (cx - 1.0 * scale * k, cy + 3.5 * scale * k),
+            (cx + 4.5 * scale * k, cy - 3.5 * scale * k),
+        ],
+        fill=rgba(DONE_CHECK, alpha),
+        width=max(2, int(round(4 * k))),
+    )
+
+
+def _draw_interval_bars_body(
+    d: ImageDraw.ImageDraw,
+    card_spec: dict,
+    steps: list[dict[str, object]],
+    *,
+    ox: int,
+    oy: int,
+    cw: int,
+    scale: int,
+    master_alpha: float,
+    reveal_p: float,
+) -> None:
+    """精品实心三态比例进度卡（对照 2026-12-23 实片验证原型，适配 ≤6 组课表）。"""
+    focus_idx, all_done = _interval_focus_step(steps)
+    focus = steps[focus_idx] if focus_idx is not None else None
+    base_accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
+    step_accent = _rgb(focus["accent"] if focus else None, base_accent)
+    accent = DONE_GREEN if all_done else step_accent
+
+    # 1. 顶部栏：强调竖条 + 课表标题 + SET / ALL DONE / READY 胶囊
+    d.rounded_rectangle(
+        [ox + 28 * scale, oy + 26 * scale, ox + 36 * scale, oy + 48 * scale],
+        radius=4 * scale,
+        fill=rgba(accent, 0.94 * master_alpha),
+    )
+    badge_text = str(card_spec.get("badge") or "")
+    if not badge_text:
+        badge_text = "ALL DONE" if all_done else ("READY" if focus_idx is None else f"SET {focus_idx + 1} / {len(steps)}")
+    f_badge = get_font(16 * scale)
+    bb = d.textbbox((0, 0), badge_text, font=f_badge)
+    bw = (bb[2] - bb[0]) + 28 * scale
+    bh = 34 * scale
+    bx2 = ox + cw - 28 * scale
+    bx1 = bx2 - bw
+    by1 = oy + 20 * scale
+    badge_bg = DONE_GREEN if all_done else PILL_BG
+    badge_fg = DARK_INK if all_done else WHITE
+    title_max_1x = max(80, int((bx1 - (ox + 48 * scale) - 12 * scale) / scale))
+    title_draw = _truncate_text(str(card_spec.get("title") or "间歇课表"), 21, title_max_1x)
+    d.text(
+        (ox + 48 * scale, oy + 22 * scale),
+        title_draw,
+        font=get_font(21 * scale),
+        fill=rgba(SAND_LIGHT, 0.94 * master_alpha),
+    )
+    d.rounded_rectangle([bx1, by1, bx2, by1 + bh], radius=17 * scale, fill=rgba(badge_bg, 0.98 * master_alpha))
+    d.text(
+        (bx1 + (bw - (bb[2] - bb[0])) / 2 - bb[0], by1 + (bh - (bb[3] - bb[1])) / 2 - bb[1]),
+        badge_text,
+        font=f_badge,
+        fill=rgba(badge_fg, master_alpha),
+    )
+
+    cur_y = oy + 62 * scale
+    cw_1x = cw // scale
+
+    # 2. Hero 行：大号当前组指标 + 右侧阶段名与心率/说明（水平互斥防撞）
+    if focus is not None:
+        hero_raw = str(card_spec.get("hero") or focus["label"])
+        num_text, unit_text = _split_hero_label(hero_raw)
+        phase_text = "全部达标" if all_done else str(focus["phase"] or card_spec.get("phase") or "")
+        hr_text = str(focus["hr"] or focus["detail"] or card_spec.get("subtitle") or "")
+        has_right_meta = bool(phase_text or hr_text)
+        left_budget_1x = int((cw_1x - 56) * (0.48 if has_right_meta else 0.96))
+        if unit_text:
+            num_size = 76 if len(num_text) <= 2 else (60 if len(num_text) <= 4 else 46)
+            while num_size > 34 and _text_w(num_text, num_size) + _text_w(unit_text, 28) + 8 > left_budget_1x:
+                num_size -= 6
+            f_num = get_font(num_size * scale)
+            unit_size = 30 if num_size >= 60 else 24
+            f_unit = get_font(unit_size * scale)
+            nbb = d.textbbox((0, 0), num_text, font=f_num)
+            nw = nbb[2] - nbb[0]
+            d.text((ox + 28 * scale, cur_y), num_text, font=f_num, fill=rgba(WHITE, master_alpha))
+            d.text(
+                (ox + 33 * scale + nw, cur_y + max(8, num_size - unit_size - 4) * scale),
+                unit_text,
+                font=f_unit,
+                fill=rgba(accent, master_alpha),
+            )
+            left_used_1x = int(nw / scale) + _text_w(unit_text, unit_size) + 10
+        else:
+            lbl_size = 46 if len(num_text) <= 4 else 34
+            hero_draw = _truncate_text(num_text, lbl_size, left_budget_1x)
+            d.text((ox + 28 * scale, cur_y + 18 * scale), hero_draw, font=get_font(lbl_size * scale), fill=rgba(WHITE, master_alpha))
+            left_used_1x = _text_w(hero_draw, lbl_size) + 8
+
+        right_budget_1x = max(80, cw_1x - 56 - left_used_1x - 16)
+        if phase_text:
+            phase_draw = _truncate_text(phase_text, 24, right_budget_1x)
+            f_phase = get_font(24 * scale)
+            pbb = d.textbbox((0, 0), phase_draw, font=f_phase)
+            d.text(
+                (ox + cw - 28 * scale - (pbb[2] - pbb[0]), cur_y + 16 * scale),
+                phase_draw,
+                font=f_phase,
+                fill=rgba(accent, master_alpha),
+            )
+        if hr_text:
+            hr_draw = _truncate_text(hr_text, 15, right_budget_1x)
+            f_hr = get_font(15 * scale)
+            hbb = d.textbbox((0, 0), hr_draw, font=f_hr)
+            hr_y = cur_y + (52 if phase_text else 34) * scale
+            d.text(
+                (ox + cw - 28 * scale - (hbb[2] - hbb[0]), hr_y),
+                hr_draw,
+                font=f_hr,
+                fill=rgba(WHITE, 0.80 * master_alpha),
+            )
+        cur_y += 92 * scale
+
+    # 3. 目标配速 / 实跑均配药丸条（自适应字号防撞左侧标签）
+    pill_label, pill_val = _interval_pill_content(card_spec, focus, all_done)
+    if pill_val:
+        px1, py1, px2, py2 = ox + 28 * scale, cur_y + 4 * scale, ox + cw - 28 * scale, cur_y + 64 * scale
+        pill_h = py2 - py1
+        d.rounded_rectangle([px1, py1, px2, py2], radius=18 * scale, fill=rgba(PILL_BG, 0.96 * master_alpha))
+        f_plbl = get_font(18 * scale)
+        lbb = d.textbbox((0, 0), pill_label, font=f_plbl)
+        lbl_w_1x = int((lbb[2] - lbb[0]) / scale)
+        d.text(
+            (px1 + 20 * scale, py1 + (pill_h - (lbb[3] - lbb[1])) / 2 - lbb[1]),
+            pill_label,
+            font=f_plbl,
+            fill=rgba(SAND_LIGHT, 0.92 * master_alpha),
+        )
+        explicit_unit = card_spec.get("pill_unit")
+        if explicit_unit is not None:
+            unit_suffix = str(explicit_unit).strip()
+        elif _PACE_VAL_RE.match(pill_val) and "/" not in pill_val:
+            unit_suffix = "/km"
+        else:
+            unit_suffix = ""
+        f_punit = get_font(16 * scale)
+        unit_w_1x = (_text_w(unit_suffix, 16) + 6) if unit_suffix else 0
+        val_budget_1x = max(80, (cw_1x - 56) - 40 - lbl_w_1x - 16 - unit_w_1x)
+        val_size = 30
+        for cand_sz in (30, 24, 20):
+            val_size = cand_sz
+            if _text_w(pill_val, cand_sz) <= val_budget_1x:
+                break
+        val_draw = _truncate_text(pill_val, val_size, val_budget_1x)
+        f_pval = get_font(val_size * scale)
+        vbb = d.textbbox((0, 0), val_draw, font=f_pval)
+        if unit_suffix:
+            ubb = d.textbbox((0, 0), unit_suffix, font=f_punit)
+            ux = px2 - 20 * scale - (ubb[2] - ubb[0])
+            vx = ux - 6 * scale - (vbb[2] - vbb[0])
+            d.text(
+                (ux, py1 + (pill_h - (ubb[3] - ubb[1])) / 2 - ubb[1] + 3 * scale),
+                unit_suffix,
+                font=f_punit,
+                fill=rgba(WHITE, 0.76 * master_alpha),
+            )
+        else:
+            vx = px2 - 20 * scale - (vbb[2] - vbb[0])
+        val_col = DONE_PACE_COL if (all_done and focus and focus["actual"]) else WHITE
+        d.text(
+            (vx, py1 + (pill_h - (vbb[3] - vbb[1])) / 2 - vbb[1] - 1 * scale),
+            val_draw,
+            font=f_pval,
+            fill=rgba(val_col, master_alpha),
+        )
+        cur_y += 68 * scale
+
+    # 4. 实心三态比例进度条 + 绿勾 + NOW 胶囊 + 右对齐实跑均配列（全程防水平越界）
+    cur_y += 12 * scale
+    row_h = 34 * scale
+    max_lbl_w = max((_text_w(str(s["label"]), 16) for s in steps), default=36)
+    label_col_w = max(52, min(92, max_lbl_w + 14))
+    bar_x = ox + (28 + label_col_w) * scale
+    pace_right_x = ox + cw - 28 * scale
+    max_actual_w = max((_text_w(str(s["actual"]), 17) for s in steps if s["actual"]), default=0)
+    # 右侧预留需同时容纳：条尾绿勾/NOW 胶囊(60px) 或 绿勾(34px)+实跑配速+间距(14px)
+    right_reserve_1x = max(64, (34 + min(110, max_actual_w) + 14) if max_actual_w > 0 else 64)
+    max_w = max(24 * scale, (pace_right_x - right_reserve_1x * scale) - bar_x)
+    bar_h = 16 * scale
+
+    f_step = get_font(16 * scale)
+    f_tag = get_font(12 * scale)
+    f_actual = get_font(17 * scale)
+    ref_pbb = d.textbbox((0, 0), "4'06\"", font=f_actual)
+    ref_ph = ref_pbb[3] - ref_pbb[1]
+    ref_ptop = ref_pbb[1]
+
+    bar_fill = clamp01(reveal_p)
+    now_alpha = clamp01((reveal_p - 0.35) / 0.45)
+
+    for i, st in enumerate(steps):
+        ry = cur_y + i * row_h
+        by = ry + 4 * scale
+        bar_mid_y = by + bar_h / 2
+        bw = max(bar_h, int(round(max_w * float(st["ratio"]))))
+        state = str(st["state"])
+        st_accent = _rgb(st["accent"], step_accent if state == "active" else base_accent)
+
+        if state == "done":
+            lcol = rgba((190, 224, 200), master_alpha)
+        elif state == "active":
+            lcol = rgba(WHITE, master_alpha)
+        else:
+            lcol = rgba((180, 158, 138), master_alpha)
+        lbl_draw = _truncate_text(str(st["label"]), 16, label_col_w - 10)
+        lbb = d.textbbox((0, 0), lbl_draw, font=f_step)
+        d.text(
+            (ox + 28 * scale, by + (bar_h - (lbb[3] - lbb[1])) / 2 - lbb[1]),
+            lbl_draw,
+            font=f_step,
+            fill=lcol,
+        )
+
+        if state == "done":
+            d.rounded_rectangle(
+                [bar_x, by, bar_x + bw, by + bar_h],
+                radius=8 * scale,
+                fill=rgba(DONE_GREEN, 0.94 * master_alpha),
+            )
+            _draw_check_badge(d, bar_x + bw + 16 * scale, bar_mid_y, 9 * scale, master_alpha, scale)
+            actual_raw = str(st["actual"] or "")
+            if actual_raw:
+                actual_draw = _truncate_text(actual_raw, 17, 108)
+                apbb = d.textbbox((0, 0), actual_draw, font=f_actual)
+                ap_w = apbb[2] - apbb[0]
+                d.text(
+                    (pace_right_x - ap_w - apbb[0], by + (bar_h - ref_ph) / 2 - ref_ptop),
+                    actual_draw,
+                    font=f_actual,
+                    fill=rgba(DONE_PACE_COL, 0.96 * master_alpha),
+                )
+        elif state == "active":
+            d.rounded_rectangle(
+                [bar_x, by, bar_x + bw, by + bar_h],
+                radius=8 * scale,
+                fill=rgba(EMPTY_FILL, 0.95 * master_alpha),
+                outline=rgba(EMPTY_STROKE, 0.65 * master_alpha),
+                width=2,
+            )
+            fill_w = max(bar_h, int(round(bw * bar_fill)))
+            d.rounded_rectangle(
+                [bar_x - 3 * scale, by - 3 * scale, bar_x + fill_w + 3 * scale, by + bar_h + 3 * scale],
+                radius=11 * scale,
+                fill=rgba(st_accent, 0.28 * master_alpha),
+            )
+            d.rounded_rectangle(
+                [bar_x, by, bar_x + fill_w, by + bar_h],
+                radius=8 * scale,
+                fill=rgba(st_accent, master_alpha),
+                outline=rgba(WHITE, 0.92 * master_alpha),
+                width=4,
+            )
+            if now_alpha > 0.01:
+                na = now_alpha * master_alpha
+                nx1 = bar_x + bw + 10 * scale
+                ny1 = by - 2 * scale
+                d.rounded_rectangle(
+                    [nx1, ny1, nx1 + 48 * scale, ny1 + 20 * scale],
+                    radius=10 * scale,
+                    fill=rgba(st_accent, 0.94 * na),
+                )
+                nbb = d.textbbox((0, 0), "NOW", font=f_tag)
+                d.text(
+                    (nx1 + (48 * scale - (nbb[2] - nbb[0])) / 2 - nbb[0], ny1 + (20 * scale - (nbb[3] - nbb[1])) / 2 - nbb[1]),
+                    "NOW",
+                    font=f_tag,
+                    fill=rgba(_contrast_text(st_accent), na),
+                )
+        else:
+            d.rounded_rectangle(
+                [bar_x, by, bar_x + bw, by + bar_h],
+                radius=8 * scale,
+                fill=rgba(EMPTY_FILL, 0.97 * master_alpha),
+                outline=rgba(EMPTY_STROKE, 0.92 * master_alpha),
+                width=4,
+            )
+
+
 def _draw_interval_body(
     _card: Image.Image,
     d: ImageDraw.ImageDraw,
@@ -627,8 +1100,15 @@ def _draw_interval_body(
     master_alpha: float,
     reveal_p: float,
 ) -> None:
-    accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
     steps = _normalize_interval_steps(card_spec)
+    if _interval_uses_bars(card_spec, steps):
+        _draw_interval_bars_body(
+            d, card_spec, steps,
+            ox=ox, oy=oy, cw=cw, scale=scale, master_alpha=master_alpha, reveal_p=reveal_p,
+        )
+        return
+
+    accent = _rgb(card_spec.get("accent"), DEFAULT_ACCENT)
     subtitle = str(card_spec.get("subtitle") or "")
     header_h = 106 if subtitle else 86
 
@@ -947,7 +1427,10 @@ def build_preview_sheet(
         tile.alpha_composite(crop, ((tile_w - crop.width) // 2, (tile_h - crop.height) // 2))
         grid.paste(tile.convert("RGB"), (c * tile_w, r * tile_h))
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    grid.save(out_path, quality=92)
+    if out_path.suffix.lower() in {".jpg", ".jpeg"}:
+        grid.save(out_path, quality=92, subsampling=0)
+    else:
+        grid.save(out_path)
     return out_path
 
 
@@ -1027,6 +1510,8 @@ def render_from_spec(
                 "hold_last": not full_duration,
                 "fade_out": fade_out if not full_duration else None,
             }
+            if card.get("sfx") is not None:
+                ov["sfx"] = bool(card["sfx"])
             table = edl.add_overlay(table, ov, expect_duration_s=dur)
             registered += 1
         problems = edl.validate(table, require_frozen=False, check_subs_stale=False)

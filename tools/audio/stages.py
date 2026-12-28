@@ -511,11 +511,84 @@ def run_de_event_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: d
     )
 
 
+def generate_card_pop_samples(sr: int = 48000) -> np.ndarray:
+    """Synthesize a gentle, royalty-free warm UI pop (~85ms stereo float32) for graphic card entries."""
+    dur_s = 0.085
+    n = max(1, int(round(dur_s * sr)))
+    t = np.arange(n, dtype=np.float64) / sr
+    # Subtle warm upward pitch glide D5 (587Hz) -> G5 (784Hz) in first 24ms, zero harsh HF click
+    glide = 1.0 - np.exp(-t / 0.011)
+    freq = 587.33 + (783.99 - 587.33) * glide
+    phase = 2.0 * np.pi * np.cumsum(freq) / sr
+    tone = np.sin(phase) + 0.18 * np.sin(2.0 * phase + 0.3)
+
+    # 4ms cosine attack + exponential decay + smooth 8ms tail fade to zero
+    att_n = max(1, int(round(0.004 * sr)))
+    env = np.exp(-t / 0.022)
+    env[:att_n] *= 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, att_n))
+    tail_n = max(1, int(round(0.008 * sr)))
+    env[-tail_n:] *= 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, tail_n))
+
+    mono = tone * env
+    sos_lp = butter(2, min(2400.0, sr * 0.45), btype="lowpass", fs=sr, output="sos")
+    mono = sosfiltfilt(sos_lp, mono)
+    peak = float(np.max(np.abs(mono))) if mono.size else 1.0
+    if peak > 1e-9:
+        mono = mono * (0.45 / peak)
+    # Very gentle stereo shimmer (0.4ms L/R offset)
+    delay = max(1, int(round(0.0004 * sr)))
+    left = mono.astype(np.float32)
+    right = np.concatenate([np.zeros(delay, dtype=np.float32), left[:-delay]])
+    return np.stack([left, right], axis=1)
+
+
+def _decode_f32_stereo(src: Path, sr: int, tmp_dir: Path, stem: str) -> np.ndarray:
+    raw = tmp_dir / f"{stem}.f32"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+            "-i", str(src), "-ac", "2", "-ar", str(sr),
+            "-f", "f32le", "-c:a", "pcm_f32le", str(raw),
+        ],
+        check=True,
+    )
+    arr = np.fromfile(str(raw), dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros((0, 2), dtype=np.float32)
+    return arr.reshape(-1, 2)
+
+
+def _write_f32_to_wav24(samples: np.ndarray, sr: int, out_wav: Path, tmp_dir: Path) -> None:
+    out_f32 = tmp_dir / "out.f32"
+    tmp_wav = tmp_dir / "out.wav"
+    samples.astype(np.float32, copy=False).tofile(str(out_f32))
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+            "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(out_f32),
+            "-c:a", "pcm_s24le", str(tmp_wav),
+        ],
+        check=True,
+    )
+    _atomic_move(tmp_wav, out_wav)
+
+
+def _load_or_generate_card_pop(path: Path | None, sr: int, tmp_dir: Path) -> np.ndarray:
+    if path is not None and path.is_file():
+        pop = _decode_f32_stereo(path, sr, tmp_dir, "card-pop")
+        if pop.shape[0] > 0:
+            return pop
+    return generate_card_pop_samples(sr)
+
+
 def run_sfx_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
-    """Mix transition whoosh SFX AFTER denoise so wind transitions stay crisp."""
+    """Mix transition whoosh SFX and subtle graphic-card entry pops AFTER denoise."""
     t0 = time.monotonic()
     seams = ctx.whoosh_seam_frames()
-    if not seams:
+    card_enabled = bool(params.get("card_sfx_enabled", True))
+    card_cues = ctx.card_cue_times_s() if card_enabled else []
+
+    if not seams and not card_cues:
         out_wav.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(in_wav, out_wav)
         return StageResult(
@@ -523,72 +596,115 @@ def run_sfx_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[s
             output_path=out_wav,
             cached=False,
             elapsed_s=round(time.monotonic() - t0, 2),
-            metrics={"whoosh_count": 0},
+            metrics={"whoosh_count": 0, "card_sfx_count": 0},
         )
-    if not ctx.whoosh_path.is_file():
-        raise FileNotFoundError(f"whoosh.wav not found for wind transition(s): {ctx.whoosh_path}")
 
-    peak_s = probe_duration_s(ctx.whoosh_path) * WHOOSH_PEAK_RATIO
-    delays = [max(0, round(((sf / ctx.fps) - peak_s) * 1000)) for sf in seams]
     vol = float(params.get("whoosh_volume", 0.95))
-
-    if len(delays) == 1:
-        fc = (
-            f"[1:a]aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,"
-            f"adelay=delays={delays[0]}:all=1,volume={vol:.3f}[wd0];"
-            f"[0:a][wd0]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
-        )
-    else:
-        labels = "".join(f"[w{i}]" for i in range(len(delays)))
-        parts = [f"[1:a]aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,asplit={len(delays)}{labels}"]
-        mix_in = "[0:a]"
-        for i, delay in enumerate(delays):
-            parts.append(f"[w{i}]adelay=delays={delay}:all=1,volume={vol:.3f}[wd{i}]")
-            mix_in += f"[wd{i}]"
-        parts.append(f"{mix_in}amix=inputs={len(delays) + 1}:duration=first:dropout_transition=0:normalize=0[out]")
-        fc = ";".join(parts)
+    card_vol = float(params.get("card_sfx_volume", 0.22))
+    card_duck_db = float(params.get("card_sfx_speech_duck_db", -3.5))
+    delays: list[int] = []
 
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="audio-sfx-") as tmp:
-        tmp_out = Path(tmp) / "sfx.wav"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-v",
-                "error",
-                "-nostdin",
-                "-i",
-                str(in_wav),
-                "-i",
-                str(ctx.whoosh_path),
-                "-filter_complex",
-                fc,
-                "-map",
-                "[out]",
-                "-ac",
-                "2",
-                "-ar",
-                str(ctx.sample_rate),
-                str(tmp_out),
-            ],
-            check=True,
-        )
-        _atomic_move(tmp_out, out_wav)
+        tmp_dir = Path(tmp)
+        working = in_wav
+        if seams:
+            if not ctx.whoosh_path.is_file():
+                raise FileNotFoundError(f"whoosh.wav not found for wind transition(s): {ctx.whoosh_path}")
+            peak_s = probe_duration_s(ctx.whoosh_path) * WHOOSH_PEAK_RATIO
+            delays = [max(0, round(((sf / ctx.fps) - peak_s) * 1000)) for sf in seams]
+            if len(delays) == 1:
+                fc = (
+                    f"[1:a]aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,"
+                    f"adelay=delays={delays[0]}:all=1,volume={vol:.3f}[wd0];"
+                    f"[0:a][wd0]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[out]"
+                )
+            else:
+                labels = "".join(f"[w{i}]" for i in range(len(delays)))
+                parts = [f"[1:a]aformat=sample_rates={ctx.sample_rate}:channel_layouts=stereo,asplit={len(delays)}{labels}"]
+                mix_in = "[0:a]"
+                for i, delay in enumerate(delays):
+                    parts.append(f"[w{i}]adelay=delays={delay}:all=1,volume={vol:.3f}[wd{i}]")
+                    mix_in += f"[wd{i}]"
+                parts.append(f"{mix_in}amix=inputs={len(delays) + 1}:duration=first:dropout_transition=0:normalize=0[out]")
+                fc = ";".join(parts)
+            whoosh_out = tmp_dir / "whoosh.wav"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-i",
+                    str(in_wav),
+                    "-i",
+                    str(ctx.whoosh_path),
+                    "-filter_complex",
+                    fc,
+                    "-map",
+                    "[out]",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    str(ctx.sample_rate),
+                    str(whoosh_out),
+                ],
+                check=True,
+            )
+            working = whoosh_out
+
+        if card_cues:
+            sr = int(ctx.sample_rate)
+            base = _decode_f32_stereo(working, sr, tmp_dir, "base").copy()
+            custom_pop = params.get("card_sfx_path")
+            pop_path = Path(str(custom_pop)).expanduser().resolve() if custom_pop else getattr(ctx, "card_sfx_path", None)
+            pop = _load_or_generate_card_pop(pop_path, sr, tmp_dir)
+            speech_spans = load_word_spans(ctx.words_path)
+            duck_lin = float(10.0 ** (card_duck_db / 20.0))
+            n_base = base.shape[0]
+            n_pop = pop.shape[0]
+            placed: list[float] = []
+            for cue_s in card_cues:
+                i0 = int(round(cue_s * sr))
+                if i0 < 0 or i0 >= n_base:
+                    continue
+                n_copy = min(n_pop, n_base - i0)
+                if n_copy <= 0:
+                    continue
+                in_speech = any((s - 0.05) <= cue_s <= (e + 0.05) for s, e in speech_spans)
+                gain = card_vol * (duck_lin if in_speech else 1.0)
+                base[i0 : i0 + n_copy] += pop[:n_copy] * np.float32(gain)
+                placed.append(cue_s)
+            base = _soft_knee_limit(base, knee=0.78, ceiling=0.87)
+            _write_f32_to_wav24(base, sr, out_wav, tmp_dir)
+        else:
+            placed = []
+            _atomic_move(working, out_wav)
 
     return StageResult(
         name="sfx",
         output_path=out_wav,
         cached=False,
         elapsed_s=round(time.monotonic() - t0, 2),
-        metrics={"whoosh_count": len(delays), "delays_ms": delays, "volume": vol},
+        metrics={
+            "whoosh_count": len(delays),
+            "delays_ms": delays,
+            "volume": vol,
+            "card_sfx_count": len(placed),
+            "card_cue_times_s": placed,
+            "card_sfx_volume": card_vol,
+        },
     )
 
 
 def run_bgm_stage(in_wav: Path, out_wav: Path, ctx: AudioContext, params: dict[str, Any]) -> StageResult:
-    """Mix subtle mid-scooped AI BGM bed (ready for future AI BGM library; disabled by default)."""
+    """Mix subtle mid-scooped AI BGM bed (supports full-program bed, single segment, or multi-segment chapter plan)."""
     t0 = time.monotonic()
+    segments = params.get("segments")
+    if isinstance(segments, list) and segments:
+        return _run_multi_segment_bgm_stage(in_wav, out_wav, ctx, params, segments, t0)
     bgm_raw = params.get("path")
     if not bgm_raw:
         out_wav.parent.mkdir(parents=True, exist_ok=True)
@@ -874,6 +990,268 @@ def _run_segment_bgm_stage(
             "gain_db": round(gain_db, 2),
             "duck_windows": len(speech_wins),
         },
+    )
+
+
+def _measure_lufs(wav_path: Path) -> float:
+    import math
+
+    meas = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-nostdin", "-i", str(wav_path),
+            "-af", "loudnorm=I=-16:TP=-1.5:LRA=7:print_format=json",
+            "-f", "null", "-",
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    info = _parse_loudnorm_json(meas.stderr)
+    try:
+        val = float(info["input_i"])
+    except (KeyError, ValueError):
+        return float("-inf")
+    return val if math.isfinite(val) else float("-inf")
+
+
+def _prepare_segment_bgm_wav(
+    seg: dict[str, Any],
+    *,
+    seg_dur_s: float,
+    sr: int,
+    tmp_dir: Path,
+    idx: int,
+    default_hp: float,
+    default_lp: float,
+    default_scoop_hz: float,
+    default_scoop_db: float,
+) -> tuple[Path, bool]:
+    """Build EQ'd & loop/tail-stitched stereo WAV for one BGM segment. Returns (wav_path, used_tail)."""
+    bgm_path = Path(str(seg["path"])).expanduser().resolve()
+    if not bgm_path.is_file():
+        raise FileNotFoundError(f"BGM segment #{idx} file not found: {bgm_path}")
+
+    hp = float(seg.get("highpass_hz", default_hp))
+    lp = float(seg.get("lowpass_hz", default_lp))
+    scoop_hz = float(seg.get("voice_scoop_hz", default_scoop_hz))
+    scoop_db = float(seg.get("voice_scoop_db", default_scoop_db))
+    eq_chain = (
+        f"highpass=f={hp:g},lowpass=f={lp:g},"
+        f"equalizer=f={scoop_hz:g}:t=q:w=0.8:g={scoop_db:g}"
+    )
+    out_seg = tmp_dir / f"seg-{idx:02d}.wav"
+
+    tail_raw = seg.get("tail_path")
+    preserve_tail = bool(seg.get("preserve_tail", False))
+    tail_path = Path(str(tail_raw)).expanduser().resolve() if tail_raw else None
+    if preserve_tail and tail_path is not None and tail_path.is_file():
+        try:
+            tail_dur = probe_duration_s(tail_path)
+        except Exception as exc:
+            raise ValueError(f"Unreadable BGM tail file {tail_path}: {exc}") from exc
+        loop_bar_s = float(seg.get("loop_bar_s") or 0.0)
+        loop_need = seg_dur_s - tail_dur
+        can_use_tail = False
+        if loop_bar_s > 0:
+            # 严格按完整和声循环网格对齐；若区段放不下 1 个完整循环 + Tail，则退回纯循环+柔和淡出，绝不在和弦中途硬切
+            if loop_need >= loop_bar_s:
+                loop_need = int(loop_need // loop_bar_s) * loop_bar_s
+                can_use_tail = loop_need >= 1.0
+        elif loop_need >= 1.0:
+            can_use_tail = True
+
+        if can_use_tail:
+            # 15ms 极短三角交叉淡化消除 Loop 混响尾与 Tail 起点的微咔哒
+            xfade_s = 0.015
+            loop_trim = loop_need + xfade_s
+            fc = (
+                f"[0:a]atrim=0:{loop_trim:.6f},asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates={sr}:channel_layouts=stereo[lp];"
+                f"[1:a]asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates={sr}:channel_layouts=stereo[tl];"
+                f"[lp][tl]acrossfade=d={xfade_s:.3f}:c1=tri:c2=tri,{eq_chain}[out]"
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+                    "-stream_loop", "-1", "-i", str(bgm_path),
+                    "-i", str(tail_path),
+                    "-filter_complex", fc,
+                    "-map", "[out]",
+                    "-ac", "2", "-ar", str(sr), "-c:a", "pcm_s24le",
+                    str(out_seg),
+                ],
+                check=True,
+            )
+            return out_seg, True
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+            "-stream_loop", "-1", "-i", str(bgm_path),
+            "-af", f"atrim=0:{seg_dur_s:.6f},asetpts=PTS-STARTPTS,{eq_chain}",
+            "-ac", "2", "-ar", str(sr), "-c:a", "pcm_s24le",
+            str(out_seg),
+        ],
+        check=True,
+    )
+    return out_seg, False
+
+
+def _run_multi_segment_bgm_stage(
+    in_wav: Path,
+    out_wav: Path,
+    ctx: AudioContext,
+    params: dict[str, Any],
+    segments: list[dict[str, Any]],
+    t0: float,
+) -> StageResult:
+    """Mix a multi-segment chapter BGM plan with EQ voice scoop, speech ducking, and optional natural tails."""
+    import math
+
+    sr = int(ctx.sample_rate)
+    default_hp = float(params.get("highpass_hz", 80.0))
+    default_lp = float(params.get("lowpass_hz", 9000.0))
+    default_scoop_hz = float(params.get("voice_scoop_hz", 1600.0))
+    default_scoop_db = float(params.get("voice_scoop_db", -4.0))
+    ramp_s = 0.22
+
+    raw_words = getattr(ctx, "words", None)
+    if raw_words is None:
+        raw_words = load_word_spans(getattr(ctx, "words_path", None))
+
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    seg_metrics: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="audio-multibgm-") as tmp:
+        tmp_dir = Path(tmp)
+        base = _decode_f32_stereo(in_wav, sr, tmp_dir, "base").copy()
+        n_base = base.shape[0]
+        dur_s = n_base / sr if sr > 0 else 0.0
+        bgm_mix = np.zeros_like(base, dtype=np.float32)
+        base_env = np.ones(n_base, dtype=np.float32)
+
+        for idx, seg in enumerate(segments):
+            start_s = max(0.0, float(seg.get("start_s", 0.0)))
+            if start_s >= dur_s:
+                continue
+            raw_end = seg.get("end_s")
+            if raw_end is None:
+                src_dur = probe_duration_s(Path(str(seg["path"])).expanduser().resolve())
+                end_s = min(dur_s, start_s + src_dur)
+            else:
+                end_s = min(dur_s, float(raw_end))
+            seg_dur_s = end_s - start_s
+            if seg_dur_s <= 0.1:
+                continue
+
+            prepared_wav, used_tail = _prepare_segment_bgm_wav(
+                seg,
+                seg_dur_s=seg_dur_s,
+                sr=sr,
+                tmp_dir=tmp_dir,
+                idx=idx,
+                default_hp=default_hp,
+                default_lp=default_lp,
+                default_scoop_hz=default_scoop_hz,
+                default_scoop_db=default_scoop_db,
+            )
+            in_lufs = _measure_lufs(prepared_wav)
+            target_lufs = float(seg.get("target_lufs", params.get("target_lufs", -28.0)))
+            gain_db = max(-40.0, min(24.0, target_lufs - in_lufs)) if math.isfinite(in_lufs) else 0.0
+            gain_lin = float(10.0 ** (gain_db / 20.0))
+
+            seg_pcm = _decode_f32_stereo(prepared_wav, sr, tmp_dir, f"seg-{idx:02d}")
+            if seg_pcm.shape[0] == 0:
+                continue
+            actual_start_s = start_s
+            if used_tail and bool(seg.get("align_end", False)):
+                prep_dur_s = seg_pcm.shape[0] / sr
+                if prep_dur_s < seg_dur_s:
+                    actual_start_s = max(start_s, end_s - prep_dur_s)
+            i0 = max(0, int(round(actual_start_s * sr)))
+            i_end_cap = min(n_base, int(round(end_s * sr)))
+            n_seg = min(seg_pcm.shape[0], max(0, i_end_cap - i0))
+            if n_seg <= 0:
+                continue
+            actual_dur_s = n_seg / sr
+
+            env = np.ones(n_seg, dtype=np.float32) * np.float32(gain_lin)
+            duck_db = min(0.0, float(seg.get("duck_db", -6.0)))
+            duck_lin = float(10.0 ** (duck_db / 20.0))
+            speech_wins = _merge_speech_windows(raw_words or [], actual_start_s, actual_start_s + actual_dur_s)
+            ramp_n = max(1, int(round(ramp_s * sr)))
+
+            # Optional ambient attenuation during non-speaking music moments (smooth fade-in and fade-out)
+            amb_db = float(seg.get("ambient_atten_db", 0.0))
+            local_base_env = np.ones(n_seg, dtype=np.float32)
+            if amb_db < -0.1:
+                amb_lin = float(10.0 ** (amb_db / 20.0))
+                local_base_env[:] = amb_lin
+                edge_n = min(int(round(0.25 * sr)), n_seg // 2)
+                if edge_n > 0:
+                    c_in = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, edge_n, dtype=np.float32))
+                    local_base_env[:edge_n] = 1.0 - (1.0 - amb_lin) * c_in
+                    c_out = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, edge_n, dtype=np.float32))
+                    local_base_env[-edge_n:] = np.maximum(local_base_env[-edge_n:], amb_lin + (1.0 - amb_lin) * c_out)
+
+            for ws, we in speech_wins:
+                a = max(0, int(round((ws - actual_start_s) * sr)))
+                b = min(n_seg, int(round((we - actual_start_s) * sr)))
+                if b <= a:
+                    continue
+                env[a:b] = np.minimum(env[a:b], np.float32(gain_lin * duck_lin))
+                local_base_env[a:b] = 1.0
+                rl = min(ramp_n, a)
+                if rl > 0:
+                    c = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, rl, dtype=np.float32))
+                    env[a - rl : a] = np.minimum(env[a - rl : a], np.float32(gain_lin) * (1.0 - (1.0 - duck_lin) * c))
+                    if amb_db < -0.1:
+                        amb_lin = float(10.0 ** (amb_db / 20.0))
+                        local_base_env[a - rl : a] = np.maximum(local_base_env[a - rl : a], amb_lin + (1.0 - amb_lin) * c)
+                rr = min(ramp_n, n_seg - b)
+                if rr > 0:
+                    c = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, rr, dtype=np.float32))
+                    env[b : b + rr] = np.minimum(env[b : b + rr], np.float32(gain_lin) * (duck_lin + (1.0 - duck_lin) * c))
+                    if amb_db < -0.1:
+                        amb_lin = float(10.0 ** (amb_db / 20.0))
+                        local_base_env[b : b + rr] = np.maximum(local_base_env[b : b + rr], 1.0 - (1.0 - amb_lin) * c)
+
+            # Smooth cosine fade-in and (when no natural tail is used) cosine fade-out
+            fade_in_s = max(0.0, float(seg.get("fade_in_s", 1.0)))
+            fade_out_s = 0.0 if used_tail else max(0.0, float(seg.get("fade_out_s", 2.0)))
+            fi_n = min(int(round(fade_in_s * sr)), n_seg // 2)
+            if fi_n > 0:
+                env[:fi_n] *= 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, fi_n, dtype=np.float32))
+            fo_n = min(int(round(fade_out_s * sr)), n_seg // 2)
+            if fo_n > 0:
+                env[-fo_n:] *= 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fo_n, dtype=np.float32))
+
+            bgm_mix[i0 : i0 + n_seg] += seg_pcm[:n_seg] * env[:, None]
+            if amb_db < -0.1:
+                base_env[i0 : i0 + n_seg] = np.minimum(base_env[i0 : i0 + n_seg], local_base_env)
+
+            seg_metrics.append(
+                {
+                    "label": str(seg.get("label") or Path(str(seg["path"])).stem),
+                    "path": str(seg["path"]),
+                    "start_s": round(actual_start_s, 3),
+                    "end_s": round(actual_start_s + actual_dur_s, 3),
+                    "target_lufs": target_lufs,
+                    "in_lufs": round(in_lufs, 2) if math.isfinite(in_lufs) else None,
+                    "gain_db": round(gain_db, 2),
+                    "duck_db": duck_db,
+                    "duck_windows": len(speech_wins),
+                    "used_tail": used_tail,
+                }
+            )
+
+        mixed = _soft_knee_limit(base * base_env[:, None] + bgm_mix, knee=0.78, ceiling=0.87)
+        _write_f32_to_wav24(mixed, sr, out_wav, tmp_dir)
+
+    return StageResult(
+        name="bgm",
+        output_path=out_wav,
+        cached=False,
+        elapsed_s=round(time.monotonic() - t0, 2),
+        metrics={"mode": "multi-segment", "segment_count": len(seg_metrics), "segments": seg_metrics},
     )
 
 

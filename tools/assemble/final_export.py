@@ -703,11 +703,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-denoise", action="store_true", help="音频管线开关：关闭 AI 降噪段")
     parser.add_argument("--no-de-sniffle", action="store_true", help="音频管线开关：关闭高频柔化吸鼻段")
+    parser.add_argument("--no-card-sfx", action="store_true", help="音频管线开关：关闭动效卡片入画轻提示音")
     parser.add_argument("--atten-lim-db", type=float, default=None, help="覆盖降噪最大衰减 dB（如 12 或 8）")
+    parser.add_argument("--no-bgm", action="store_true", help="一键关闭所有 BGM（覆写 --bgm/--bgm-plan/--bgm-auto）")
     parser.add_argument("--bgm", default=None, help="可选 BGM 文件路径（启用 bgm 段）")
     parser.add_argument("--bgm-lufs", type=float, default=None, help="覆盖 BGM 目标响度 LUFS（默认 -33）")
     parser.add_argument("--bgm-start", type=float, default=None, help="分段 BGM 落点秒数（单次播放，不循环不淡出）")
     parser.add_argument("--bgm-duck-db", type=float, default=None, help="分段 BGM 说话压低 dB（默认 -8）")
+    parser.add_argument("--bgm-plan", default=None, help="多段 BGM 编排 JSON 路径")
+    parser.add_argument("--bgm-auto", choices=("story", "steady", "interval"), default=None, help="按章节自动生成多段 BGM 编排")
+    parser.add_argument("--bgm-dir", default=None, help="自定义公共 BGM 曲库目录（默认 ~/Movies/running-content/.bgm）")
     parser.add_argument("--words", default=None, help="显式指定词级时间戳 words.json（用于吸鼻词级保护）")
     args = parser.parse_args(argv)
     try:
@@ -2304,7 +2309,10 @@ def _should_use_audio_pipeline(args, media_dir: Path) -> bool:
         return False
     explicit = any(
         getattr(args, field, None)
-        for field in ("audio_profile", "no_denoise", "no_de_sniffle", "atten_lim_db", "bgm", "bgm_lufs", "bgm_start", "bgm_duck_db", "words")
+        for field in (
+            "audio_profile", "no_denoise", "no_de_sniffle", "no_card_sfx", "atten_lim_db",
+            "no_bgm", "bgm", "bgm_lufs", "bgm_start", "bgm_duck_db", "bgm_plan", "bgm_auto", "bgm_dir", "words",
+        )
     )
     if explicit:
         return True
@@ -2452,17 +2460,39 @@ def _export_from_program(args, media_dir: Path) -> int:
                 from audio import pipeline as audio_pipeline
                 from audio.spec import load_audio_spec
 
-                chosen_profile = getattr(args, "audio_profile", None) or audio_pipeline.recorded_profile(media_dir)
-                audio_spec = load_audio_spec(
-                    chosen_profile,
-                    no_denoise=bool(getattr(args, "no_denoise", False)),
-                    no_de_sniffle=bool(getattr(args, "no_de_sniffle", False)),
-                    atten_lim_db=getattr(args, "atten_lim_db", None),
-                    bgm_path=getattr(args, "bgm", None),
-                    bgm_lufs=getattr(args, "bgm_lufs", None),
-                    bgm_start_s=getattr(args, "bgm_start", None),
-                    bgm_duck_db=getattr(args, "bgm_duck_db", None),
+                has_audio_overrides = any(
+                    getattr(args, field, None)
+                    for field in (
+                        "audio_profile", "no_denoise", "no_de_sniffle", "no_card_sfx", "atten_lim_db",
+                        "no_bgm", "bgm", "bgm_lufs", "bgm_start", "bgm_duck_db", "bgm_plan", "bgm_auto", "bgm_dir",
+                    )
                 )
+                saved_spec = None if has_audio_overrides else audio_pipeline.recorded_spec(media_dir)
+                if saved_spec is not None:
+                    audio_spec = saved_spec
+                else:
+                    chosen_profile = getattr(args, "audio_profile", None) or audio_pipeline.recorded_profile(media_dir)
+                    bgm_segments = audio_pipeline.resolve_bgm_segments(
+                        media_dir,
+                        table=table,
+                        bgm_plan=getattr(args, "bgm_plan", None),
+                        bgm_auto=getattr(args, "bgm_auto", None),
+                        bgm_dir=getattr(args, "bgm_dir", None),
+                        no_bgm=bool(getattr(args, "no_bgm", False)),
+                    )
+                    audio_spec = load_audio_spec(
+                        chosen_profile,
+                        no_denoise=bool(getattr(args, "no_denoise", False)),
+                        no_de_sniffle=bool(getattr(args, "no_de_sniffle", False)),
+                        no_card_sfx=bool(getattr(args, "no_card_sfx", False)),
+                        no_bgm=bool(getattr(args, "no_bgm", False)),
+                        atten_lim_db=getattr(args, "atten_lim_db", None),
+                        bgm_path=getattr(args, "bgm", None),
+                        bgm_lufs=getattr(args, "bgm_lufs", None),
+                        bgm_start_s=getattr(args, "bgm_start", None),
+                        bgm_duck_db=getattr(args, "bgm_duck_db", None),
+                        bgm_segments=bgm_segments,
+                    )
                 words_arg = getattr(args, "words", None)
                 audio_path = audio_pipeline.final_audio_path(media_dir)
                 if audio_pipeline.final_audio_reusable(media_dir, audio_spec, table=table, words_path=words_arg):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,7 @@ import program_edl as edl  # noqa: E402
 AUDIO_RENDERS_DIR = "audio-renders"
 WHOOSH_PEAK_RATIO = 0.42
 WHOOSH_PATH = TOOLS_DIR / "assemble" / "sfx" / "whoosh.wav"
+CARD_SFX_PATH = TOOLS_DIR / "assemble" / "sfx" / "card-pop.wav"
 STILL_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 
@@ -153,6 +155,7 @@ class AudioContext:
     words_path: Path | None
     words_sig: str
     whoosh_path: Path = WHOOSH_PATH
+    card_sfx_path: Path = CARD_SFX_PATH
 
     @classmethod
     def from_media_dir(
@@ -191,6 +194,31 @@ class AudioContext:
             for sl in timeline[1:]
             if str(sl["id"]) in wind_before_ids and not int(sl["fade_frames"])
         ]
+
+    def card_cue_times_s(self) -> list[float]:
+        """Return deduplicated program timestamps (sec) for graphic overlays that want a subtle UI pop."""
+        overlays = self.table.get("overlays") or []
+        raw_times: list[float] = []
+        for ov in overlays:
+            if not isinstance(ov, dict):
+                continue
+            role = str(ov.get("role") or "").strip().lower()
+            if role != "graphic":
+                continue
+            if ov.get("sfx") is False:
+                continue
+            start_val = ov.get("program_start_s", ov.get("start_s"))
+            if start_val is None:
+                continue
+            t = float(start_val)
+            if math.isfinite(t) and t >= 0.0:
+                raw_times.append(round(t, 3))
+        raw_times.sort()
+        deduped: list[float] = []
+        for t in raw_times:
+            if not deduped or t - deduped[-1] >= 0.15:
+                deduped.append(t)
+        return deduped
 
     def total_frames(self) -> int:
         timeline = edl.frame_timeline(self.table, self.fps)
