@@ -71,7 +71,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
     transition --before <seg_id> --type cut|wind [--duration <秒>]
   ```
   `--clear` 删掉这一条覆盖，接缝回到默认。`wind` 和 `cut` 都不改成片时长，也不把字幕标成过期。
-- **冷开场**：优先取带钩子的完整原句（反常数字、当场矛盾或一句判断，不留寒暄），保留自然呼吸，只在明显口误或超长空白时修剪。转场默认落在 `lead → open` 交界处，冷开场内部不另加转场。
+- **冷开场**：优先取带钩子的完整原句（反常数字、当场矛盾或一句判断，不留寒暄），保留自然呼吸，只在明显口误或超长空白时修剪。从成片时间反查原片并生成命令用 `tools/program_edl.py --media-dir <dir> locate-lead --start <秒> --end <秒>`。转场默认落在 `lead → open` 交界处，冷开场内部不另加转场。
 - 手写贴图若按某版成片量秒数，必须带 `--expect-duration`（差超 0.15s 拒绝写入）；数据图用 `close-stats` 自动均分：
   ```bash
   python tools/program_edl.py \

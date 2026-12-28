@@ -164,6 +164,124 @@ def test_cap_prompt():
     print("ok test_cap_prompt")
 
 
+def test_mpv_edl_parse_escaped_and_silent_fallback():
+    import os
+    import subprocess
+
+    # 1. %<utf8_bytes>% 转义解析（含逗号、中文、感叹号）与注释/指令行跳过
+    assert sc.parse_mpv_edl_line("# mpv EDL v0") is None
+    assert sc.parse_mpv_edl_line("!new_stream") is None
+    tricky = "../raw/跑步,第一段!测试.mp4"
+    escaped = f"%{len(tricky.encode('utf-8'))}%{tricky},1.250000,4.500000"
+    parsed = sc.parse_mpv_edl_line(escaped)
+    assert parsed == (tricky, 1.25, 4.5), parsed
+    plain = sc.parse_mpv_edl_line("../raw/open.mp4,0.0,3.0")
+    assert plain == ("../raw/open.mp4", 0.0, 3.0), plain
+    for bad_line in (
+        "%-5%abc,0.0,1.0",
+        "%99%short,0.0,1.0",
+        "../raw/open.mp4,-1.0,2.0",
+        "../raw/open.mp4,0.0,0.0",
+    ):
+        try:
+            sc.parse_mpv_edl_line(bad_line)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid EDL line should fail: {bad_line!r}")
+
+    # 2. 静帧图片直接判定无音轨
+    assert sc._has_audio_stream(Path("slide.png")) is False
+
+    # 3. 在 preview/ 目录传相对路径 + 含转义名原片 + 无音轨静帧插入段，验证 wav 落到 <media>/asr/ 且静帧走 anullsrc
+    with tempfile.TemporaryDirectory() as d:
+        media = Path(d)
+        raw_dir = media / "raw"
+        prev_dir = media / "preview"
+        raw_dir.mkdir()
+        prev_dir.mkdir()
+        clip_a = raw_dir / "跑步,第一段!测试.mp4"
+        clip_b = raw_dir / "card.png"
+        clip_a.write_bytes(b"mp4")
+        clip_b.write_bytes(b"png")
+        edl_p = prev_dir / "2026-12-25-review-preview.edl"
+        edl_p.write_text(
+            "# mpv EDL v0\n"
+            f"%{len(tricky.encode('utf-8'))}%{tricky},0.500000,2.000000\n"
+            "../raw/card.png,0.000000,1.500000\n",
+            encoding="utf-8",
+        )
+
+        rows = sc.parse_mpv_edl(edl_p)
+        assert len(rows) == 2 and rows[0][0] == clip_a.resolve() and rows[1][0] == clip_b.resolve(), rows
+
+        seen_cmds: list[list[str]] = []
+        orig_run = subprocess.run
+        orig_has_audio = sc._has_audio_stream
+        old_cwd = Path.cwd()
+        try:
+            sc._has_audio_stream = lambda p: p.suffix.lower() != ".png"  # type: ignore[assignment]
+
+            def fake_run(cmd, **kw):
+                seen_cmds.append(list(cmd))
+                Path(cmd[-1]).write_bytes(b"RIFF")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            subprocess.run = fake_run  # type: ignore[assignment]
+            os.chdir(prev_dir)
+            wav = sc.ensure_wav(Path(edl_p.name))
+            assert wav == (media / "asr" / "2026-12-25-run-final.wav").resolve(), wav
+            assert wav.is_file()
+            assert len(seen_cmds) == 3, seen_cmds
+            # 第 1 段有音轨用 atrim，第 2 段静帧无音轨用 anullsrc
+            assert any("atrim=start=" in str(x) for x in seen_cmds[0]), seen_cmds[0]
+            assert any("anullsrc=" in str(x) for x in seen_cmds[1]), seen_cmds[1]
+        finally:
+            os.chdir(old_cwd)
+            subprocess.run = orig_run
+            sc._has_audio_stream = orig_has_audio
+
+
+def test_ensure_wav_from_edl_escaped_and_silent_real_ffmpeg():
+    import shutil
+    import subprocess
+    import wave
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("SKIP test_ensure_wav_from_edl_escaped_and_silent_real_ffmpeg (no ffmpeg)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        media = Path(d)
+        raw_dir = media / "raw"
+        prev_dir = media / "preview"
+        raw_dir.mkdir()
+        prev_dir.mkdir()
+        clip = raw_dir / "跑步,第一段!测试.mp4"
+        silent = raw_dir / "silent.mp4"
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", str(clip)],
+            check=True,
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1", "-c:v", "libx264", str(silent)],
+            check=True,
+        )
+        rel = "../raw/跑步,第一段!测试.mp4"
+        edl_p = prev_dir / "2026-12-25-review-preview.edl"
+        edl_p.write_text(
+            "# mpv EDL v0\n"
+            f"%{len(rel.encode('utf-8'))}%{rel},0.500000,1.000000\n"
+            "../raw/silent.mp4,0.000000,0.500000\n",
+            encoding="utf-8",
+        )
+        wav = sc.ensure_wav(edl_p)
+        assert wav == (media / "asr" / "2026-12-25-run-final.wav").resolve()
+        with wave.open(str(wav), "rb") as w:
+            assert w.getnchannels() == 1 and w.getframerate() == sc.SR
+            dur = w.getnframes() / w.getframerate()
+            assert abs(dur - 1.5) < 0.05, dur
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

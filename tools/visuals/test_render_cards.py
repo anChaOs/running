@@ -213,6 +213,84 @@ def test_animated_hold_last_real_ffmpeg() -> None:
         assert mov.is_file() and mov.stat().st_size > 1000
 
 
+def test_multi_templates_render_validate_and_fold_long_intervals() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        spec_path = root / "multi.json"
+        spec_path.write_text(
+            json.dumps(
+                {
+                    "cards": [
+                        {
+                            "stem": "cmp-01",
+                            "template": "compare",
+                            "title": "吃胶 vs 不吃胶",
+                            "badge": "对比",
+                            "left": {"label": "途中补胶", "points": ["后程更稳", {"title": "线粒体照常长", "sub": "不靠低血糖"}]},
+                            "right": {"label": "全程不吃", "points": ["后半程掉速", "恢复变慢"]},
+                        },
+                        {
+                            "stem": "call-01",
+                            "template": "callout",
+                            "metric": "90 分钟",
+                            "unit": "补给临界点",
+                            "badge": "结论",
+                            "headline": "超过 90 分钟空腹硬顶，掉速代价高于燃脂收益",
+                            "note": "参考：Jeukendrup 综述",
+                        },
+                        {
+                            "stem": "int-10",
+                            "template": "interval",
+                            "title": "10×400m 间歇课表",
+                            "subtitle": "目标配速 3'50\" · 休 90 秒",
+                            "active_idx": 5,
+                            "steps": [
+                                {"label": f"第{i + 1}组", "target": "3'50\"", "detail": "保持节奏不冲爆" if i == 5 else ""}
+                                for i in range(10)
+                            ],
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        res = rc.render_from_spec(spec_path, root, static_only=True)
+        assert res["count"] == 3
+        for stem in ("cmp-01", "call-01", "int-10"):
+            png = root / "static" / f"{stem}.png"
+            assert png.is_file()
+            with Image.open(png) as im:
+                assert im.size == (rc.W, rc.H)
+                alpha_px = sum(1 for a in im.getchannel("A").tobytes() if a > 128)
+                assert alpha_px > 20000, (stem, alpha_px)
+        # 10 组间歇自动折叠后，默认位置也落在安全区内不压字幕
+        cards_list = json.loads(spec_path.read_text(encoding="utf-8"))["cards"]
+        int_spec = cards_list[2]
+        cx, cy, cw = rc.resolve_card_box(int_spec)
+        assert rc.validate_card_safe_zone(int_spec, cx, cy, cw) == []
+        # 动画初帧（reveal_p=0.0）与中途帧渲染无异常
+        for card in cards_list:
+            for rp in (0.0, 0.05, 0.5, 1.0):
+                fr = rc.draw_card(card, reveal_p=rp, master_alpha=0.8)
+                assert fr.size == (rc.W, rc.H)
+        # 多组窄卡（40 组）进度条不抛 x1 > x0，空 steps / 空 points 不崩
+        many_steps = {"stem": "int-40", "template": "interval", "title": "40×100m", "active_idx": 20, "steps": [{"label": f"{i+1}"} for i in range(40)]}
+        assert rc.draw_card(many_steps, card_w=340).size == (rc.W, rc.H)
+        assert rc.draw_card({"stem": "empty-cmp", "template": "compare", "title": "空对比"}).size == (rc.W, rc.H)
+        assert rc.draw_card({"stem": "empty-int", "template": "interval", "title": "空间歇"}).size == (rc.W, rc.H)
+        # 过窄 compare 卡片应被安全区校验拦截
+        narrow_err = rc.validate_card_safe_zone(cards_list[0], 1080, 300, 300)
+        assert any("过窄" in msg for msg in narrow_err), narrow_err
+        # 未知模板应报错
+        try:
+            rc.card_template({"template": "unknown"})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unknown template should raise ValueError")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

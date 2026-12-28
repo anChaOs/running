@@ -1475,6 +1475,77 @@ class SameTableTest(unittest.TestCase):
             self.assertGreater(r_s1_end[2], 220)
             self.assertLess(r_s1_end[0], 30)
 
+    def test_locate_program_span_and_cli_locate_lead(self) -> None:
+        table = edl.empty_program("2026-12-25-demo")
+        edl.upsert_keeps(
+            table,
+            [
+                {"clip": "raw/2026-12-25-open.mp4", "src_start_s": 2.0, "src_end_s": 12.0},
+                {"clip": "raw/2026-12-25-run-a.mp4", "src_start_s": 10.0, "src_end_s": 40.0},
+                {"clip": "raw/2026-12-25-run-a.mp4", "src_start_s": 50.0, "src_end_s": 80.0},
+            ],
+        )
+        # 落在 run-a 第一段内部：program 15..22s -> src 15..22s (因为 open 占 0..10s，run-a 从 src=10 开始)
+        m_single = edl.locate_program_span(table, 15.0, 22.0)
+        self.assertEqual(len(m_single), 1)
+        self.assertEqual(m_single[0]["clip"], "raw/2026-12-25-run-a.mp4")
+        self.assertAlmostEqual(m_single[0]["src_start_s"], 15.0)
+        self.assertAlmostEqual(m_single[0]["src_end_s"], 22.0)
+        self.assertTrue(m_single[0]["hud"])
+        cmd = edl.format_lead_command("/tmp/m", m_single[0])
+        self.assertIn("lead --clip raw/2026-12-25-run-a.mp4 --start 15.000 --end 22.000 --hud", cmd)
+        cmd_no_hud = edl.format_lead_command("/tmp/m", m_single[0], hud=False)
+        self.assertNotIn("--hud", cmd_no_hud)
+
+        # 横跨句间刀（program 38..43s：前段 src 38..40s，后段 src 50..53s）
+        m_cross = edl.locate_program_span(table, 38.0, 43.0)
+        self.assertEqual(len(m_cross), 2)
+        self.assertAlmostEqual(m_cross[0]["src_start_s"], 38.0)
+        self.assertAlmostEqual(m_cross[0]["src_end_s"], 40.0)
+        self.assertAlmostEqual(m_cross[1]["src_start_s"], 50.0)
+        self.assertAlmostEqual(m_cross[1]["src_end_s"], 53.0)
+
+        # 边界 0.0002s 伪重叠不产出 0 秒片段
+        m_edge = edl.locate_program_span(table, 10.0 - 0.0002, 15.0)
+        self.assertEqual(len(m_edge), 1)
+        self.assertEqual(m_edge[0]["clip"], "raw/2026-12-25-run-a.mp4")
+
+        with self.assertRaises(ValueError):
+            edl.locate_program_span(table, 100.0, 105.0)
+        with self.assertRaises(ValueError):
+            edl.locate_program_span(table, 60.0, 75.0)
+
+        # CLI locate-lead：--json、纯文本单段（支持 MM:SS 与 --no-hud）以及跨多段文本输出
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td)
+            edl.save(media, table)
+            cli = [sys.executable, str(Path(__file__).resolve().parent / "program_edl.py"), "--media-dir", str(media)]
+            out_json = subprocess.check_output(
+                [*cli, "locate-lead", "--start", "0:00:15.00", "--end", "00:22", "--json"],
+                text=True,
+            )
+            payload = json.loads(out_json)
+            self.assertEqual(len(payload), 1)
+            self.assertAlmostEqual(payload[0]["src_start_s"], 15.0)
+            self.assertIn("--hud", payload[0]["command"])
+
+            out_txt = subprocess.check_output(
+                [*cli, "locate-lead", "--start", "15", "--end", "22", "--no-hud"],
+                text=True,
+            )
+            self.assertIn("match:", out_txt)
+            self.assertNotIn("--hud", out_txt)
+
+            out_cross = subprocess.check_output(
+                [*cli, "locate-lead", "--start", "38", "--end", "43", "--hud"],
+                text=True,
+            )
+            self.assertIn("crosses 2 segments", out_cross)
+            self.assertIn("suggested (longest segment):", out_cross)
+            self.assertIn("--hud", out_cross)
+
 
 class TodoTest(unittest.TestCase):
     def test_later_steps_cannot_skip_ahead(self) -> None:

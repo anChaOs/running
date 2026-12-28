@@ -248,8 +248,99 @@ def fix_terms(text: str, prompt: str | None) -> tuple[str, list[tuple[str, str]]
     return text, fixes
 
 
+_STILL_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+
+
+def parse_mpv_edl_line(raw_line: str) -> tuple[str, float, float] | None:
+    """解析 mpv EDL v0 单行（支持 %<utf8_bytes>% 转义），返回 (clip, start_s, length_s)。"""
+    import math
+
+    line = raw_line.strip()
+    if not line or line.startswith("#") or line.startswith("!"):
+        return None
+    raw = line.encode("utf-8")
+    pos = 0
+    fields: list[str] = []
+    n = len(raw)
+    while pos <= n:
+        if pos < n and raw[pos:pos + 1] == b"%":
+            end_len = raw.find(b"%", pos + 1)
+            if end_len == -1:
+                raise ValueError(f"invalid mpv EDL length escape: {raw_line!r}")
+            len_bytes = raw[pos + 1:end_len]
+            if not len_bytes or not len_bytes.isdigit():
+                raise ValueError(f"invalid mpv EDL byte length: {raw_line!r}")
+            byte_len = int(len_bytes.decode("ascii"))
+            val_start = end_len + 1
+            val_end = val_start + byte_len
+            if val_end > n:
+                raise ValueError(f"truncated mpv EDL length escape: {raw_line!r}")
+            fields.append(raw[val_start:val_end].decode("utf-8"))
+            pos = val_end
+            if pos < n and raw[pos:pos + 1] == b",":
+                pos += 1
+            elif pos == n:
+                break
+            else:
+                raise ValueError(f"expected ',' after mpv EDL length escape: {raw_line!r}")
+        else:
+            comma = raw.find(b",", pos)
+            if comma == -1:
+                fields.append(raw[pos:].decode("utf-8"))
+                break
+            fields.append(raw[pos:comma].decode("utf-8"))
+            pos = comma + 1
+    if len(fields) < 3:
+        return None
+    start_s = float(fields[1])
+    length_s = float(fields[2])
+    if not (math.isfinite(start_s) and math.isfinite(length_s)) or start_s < 0 or length_s <= 0:
+        raise ValueError(f"invalid mpv EDL range ({start_s}, {length_s}): {raw_line!r}")
+    return fields[0], start_s, length_s
+
+
+def parse_mpv_edl(src: Path) -> list[tuple[Path, float, float]]:
+    """读取 mpv EDL v0 文件并解析各片段的绝对原片路径与区间。"""
+    edl_path = src.expanduser().resolve()
+    rows: list[tuple[Path, float, float]] = []
+    for raw_line in edl_path.read_text(encoding="utf-8").splitlines():
+        parsed = parse_mpv_edl_line(raw_line)
+        if parsed is None:
+            continue
+        clip_ref, start_s, length_s = parsed
+        clip_path = (edl_path.parent / clip_ref).resolve()
+        if not clip_path.is_file():
+            raise FileNotFoundError(f"EDL 引用的原片不存在: {clip_path}")
+        rows.append((clip_path, start_s, length_s))
+    return rows
+
+
+def _has_audio_stream(path: Path) -> bool:
+    if path.suffix.lower() in _STILL_EXTS:
+        return False
+    import subprocess
+
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "default=nw=1:nk=1",
+            str(path),
+        ],
+        text=True,
+    ).strip()
+    return bool(raw)
+
+
 def ensure_wav(src: Path) -> Path:
     """传成片 mp4 或审片 .edl 时自动抽 16k 单声道 wav 到 <media>/asr/<stem>.wav（已有且更新就复用）。"""
+    src = src.expanduser().resolve()
     if src.suffix.lower() == ".wav":
         return src
     import subprocess
@@ -257,18 +348,7 @@ def ensure_wav(src: Path) -> Path:
         media_dir = src.parent.parent if src.parent.name == "preview" else src.parent
         stem = src.stem[:-len("-review-preview")] + "-run-final" if src.stem.endswith("-review-preview") else src.stem
         wav = media_dir / "asr" / (stem + ".wav")
-        rows: list[tuple[Path, float, float]] = []
-        for raw_line in src.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(",")
-            if len(parts) < 3:
-                continue
-            clip_path = (src.parent / parts[0]).resolve()
-            if not clip_path.is_file():
-                raise FileNotFoundError(f"EDL 引用的原片不存在: {clip_path}")
-            rows.append((clip_path, float(parts[1]), float(parts[2])))
+        rows = parse_mpv_edl(src)
         if not rows:
             raise ValueError(f"EDL 中没有有效片段: {src}")
         latest_mtime = max(src.stat().st_mtime, *(p.stat().st_mtime for p, _, _ in rows))
@@ -278,6 +358,7 @@ def ensure_wav(src: Path) -> Path:
         wav.parent.mkdir(parents=True, exist_ok=True)
         print(f"[asr] 按 EDL 抽音频 {src.name} ({len(rows)} 段) → asr/{wav.name}", file=sys.stderr)
         tmp_wav = wav.with_suffix(".wav.part")
+        audio_probe_cache: dict[Path, bool] = {}
         try:
             with tempfile.TemporaryDirectory(prefix="edl-wav-") as tmp:
                 tmp_dir = Path(tmp)
@@ -285,8 +366,12 @@ def ensure_wav(src: Path) -> Path:
                 for idx, (clip_path, start_s, length_s) in enumerate(rows):
                     seg = tmp_dir / f"{idx:04d}.wav"
                     samples = max(1, int(round(length_s * SR)))
-                    subprocess.run(
-                        [
+                    has_audio = audio_probe_cache.get(clip_path)
+                    if has_audio is None:
+                        has_audio = _has_audio_stream(clip_path)
+                        audio_probe_cache[clip_path] = has_audio
+                    if has_audio:
+                        cmd = [
                             "ffmpeg", "-y", "-loglevel", "error",
                             "-i", str(clip_path),
                             "-vn",
@@ -299,9 +384,16 @@ def ensure_wav(src: Path) -> Path:
                             ),
                             "-c:a", "pcm_s16le",
                             str(seg),
-                        ],
-                        check=True,
-                    )
+                        ]
+                    else:
+                        cmd = [
+                            "ffmpeg", "-y", "-loglevel", "error",
+                            "-f", "lavfi", "-i", f"anullsrc=r={SR}:cl=mono",
+                            "-af", f"atrim=end_sample={samples}",
+                            "-c:a", "pcm_s16le",
+                            str(seg),
+                        ]
+                    subprocess.run(cmd, check=True)
                     escaped = str(seg).replace("'", "'\\''")
                     concat_lines.append(f"file '{escaped}'")
                 concat_txt = tmp_dir / "concat.txt"

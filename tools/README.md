@@ -8,7 +8,7 @@
 - `assemble/final_export.py`：字幕人工确认后的唯一最终导出入口。`--measure-only` 可在校对时先测成片混音。`--confirmed` 从原片、HUD alpha 和 stats 图片一次完成裁切、叠加、拼接、烧字幕、套用已测响度与 HEVC 输出；缺准备会先补上。
 - `assemble/assemble_episode.py`、`burn_ass.py`、`loudness_only.py`：历史旁路，仅供旧期维护，不属于新流程。
 - `cover/`：三比例备用封面排版（`compose_cover.py`，默认无贴纸描边与金色大字）与手机信息流 320px 小图/时长角标自检拼图（`preview_thumb.py`）。
-- `visuals/`：暖墨沙透明动效信息卡片渲染与一键入表（`render_cards.py`，默认短入场 `.mov` 配合 `hold_last` + 安全区硬校验）。
+- `visuals/`：暖墨沙多模板透明动效信息卡片（`render_cards.py`：支持 `list` / `compare` / `callout` / `interval` 四套模板，默认短入场 `.mov` 配合 `hold_last` + 安全区硬校验）。
 - `qc/`：成片高风险帧自动定位抽帧与标注拼图（`extract_qc_frames.py`：HUD 首现、最宽字幕 Top 2、甩镜接缝、贴图/动效卡片、收尾段），供 `p3-qc` 多模态 Agent 一次看图验收。
 - `publish/`：上传打包（`pack_upload.py` → 媒体目录 `upload/`）；统一全自动云端发布编排（`publish_cloud.py`：双平台预检 → 传 GCS 一次 → 默认并发触发 YouTube + B 站 → 自动轮询结果并落账，支持 `--steps` / `--platforms` / `--no-parallel` / `--no-wait` 灵活拆步）及底层三个原子脚本：`stage_gcs.py`（GCS 暂存）、`youtube_cloud.py`（+ `cloud_yt/` Cloud Run Job，支持 `--source drive` 备用）、`bilibili_cloud.py`（+ `cloud_bili/` 东京 SSH / Cloud Run）；复盘日志与发布报告同步到 Google Drive（`sync_retrospect_drive.py`）。
 - `kb_lint.py`：轻量知识库体检脚本，校验 `knowledge/wiki/` 的 frontmatter（含 `aliases`）、`index.md` 同步、`[[wikilink]]` / `related` 断链、`sources` 路径合法性、超长页与历史残留。
