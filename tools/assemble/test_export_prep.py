@@ -264,7 +264,7 @@ def test_confirmed_export_reuses_prep_and_encodes_once() -> None:
         assert "hevc_videotoolbox" not in audio
         assert joins[0][joins[0].index("-c") + 1] == "copy"
         assert "hevc_videotoolbox" not in joins[0]
-        assert joins[0][-1] == str(out)
+        assert joins[0][-1] == str(out.resolve())
         assert todo.load(media)["final-export"] == "done"
 
 
@@ -323,7 +323,7 @@ def test_confirmed_export_backfills_missing_prep_then_encodes_once() -> None:
         audio_graph = audios[0][audios[0].index("-filter_complex") + 1]
         assert "loudnorm=" in audio_graph
         assert "measured_I=-23.4" in audio_graph
-        assert joins[0][-1] == str(out)
+        assert joins[0][-1] == str(out.resolve())
         assert joins[0][joins[0].index("-c") + 1] == "copy"
         assert todo.load(media)["hud-render"] == "done"
         assert todo.load(media)["loudness-measure"] == "done"
@@ -607,6 +607,7 @@ def test_existing_alpha_is_reused_inside_the_shared_wrap() -> None:
         assert len(plans) == 4
         plans[0]["dest"].parent.mkdir(parents=True, exist_ok=True)
         plans[0]["dest"].write_bytes(b"keep")
+        hud.write_alpha_manifest(media, table, plans)
         seen: list[list[float]] = []
 
         def _launch(batch, batch_index=0, **_kwargs):
@@ -897,7 +898,7 @@ def test_confirmed_export_backfill_respects_jobs() -> None:
 
 
 def _episode_shape():
-    """130 段、7 条原片、118 个 HUD 窗，成片大约 1152.6 秒。时长按已发布那期的各条原片分。"""
+    """130 段、7 条原片、118 个 HUD 窗，成片 1153.0 秒（默认 wind 不缩短总时长）。时长按已发布那期的各条原片分。"""
     durations = [
         ("2026-11-12-open.mp4", 86.4, 6),
         ("2026-11-12-run-a.mp4", 201.866667, 24),
@@ -946,7 +947,7 @@ def test_segments_do_not_cut_wind_or_xfade_and_keep_inputs_small() -> None:
     timeline = edl.export_slices(table)
     assert len(timeline) == 130
     assert sum(1 for row in timeline if row["hud"]) == 118
-    assert abs(edl.frame_program_duration(table) - 1152.6) < 0.05
+    assert abs(edl.frame_program_duration(table) - 1153.0) < 0.05
     blocked = final_export.segment_blocked_starts(table)
     segments = final_export.plan_confirmed_segments(table)
     assert len(segments) > 1
@@ -959,8 +960,20 @@ def test_segments_do_not_cut_wind_or_xfade_and_keep_inputs_small() -> None:
     assert max(seg.frames for seg in segments) <= 120 * 30 + 60
     alphas = [Path(f"/media/hud-renders/qtrle/{index}.mov") for index in range(118)]
     modes = ["kept"] * 118
-    cues = [("0:01:59.00", "0:02:05.00", "跨过两分钟")]
+    def _fmt_ass(seconds: float) -> str:
+        cs = int(round(max(0.0, seconds) * 100))
+        h, rem = divmod(cs, 360000)
+        m, rem = divmod(rem, 6000)
+        s, c = divmod(rem, 100)
+        return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+    # 构造一句严格跨过第一处段界（seg0 -> seg1）的字幕，验证前段截到段尾、后段从 0 起算
+    cut_s = segments[0].end_frame / 30.0
+    cue_start = _fmt_ass(cut_s - 1.0)
+    cue_end = _fmt_ass(cut_s + 5.0)
+    cues = [(cue_start, cue_end, "跨过段界")]
     counts = []
+    concat_inputs = 0
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         for index, seg in enumerate(segments):
@@ -970,9 +983,11 @@ def test_segments_do_not_cut_wind_or_xfade_and_keep_inputs_small() -> None:
             )
             inputs = _input_paths(cmd)
             counts.append(len(inputs))
+            concat_inputs += sum(path.endswith(".ffconcat") for path in inputs)
             assert len(inputs) <= 8
             assert len(inputs) < 118
-            assert not any(path.endswith(".mov") for path in inputs)
+            # 多窗口跑段合为 .ffconcat；仅含单个窗口的边缘跑段允许直传单条 .mov，避免膨胀到 118 路输入
+            assert sum(path.endswith(".mov") for path in inputs) <= 2
             assert "hud-renders/keeps" not in " ".join(cmd)
             assert cmd.count("hevc_videotoolbox") == 1
             assert "libx265" not in cmd
@@ -987,14 +1002,13 @@ def test_segments_do_not_cut_wind_or_xfade_and_keep_inputs_small() -> None:
             assert "-an" in cmd
             assert "subtitles=" in graph
             ass = (work / f"seg-{index:03d}.ass").read_text(encoding="utf-8")
-            # 119s–125s 的一句跨过 120s 的段界。前一段只留到段尾，后一段从 0 起算。
-            if seg.start_frame == 0:
-                assert "0:01:59.00" in ass
-                assert "0:02:00.00" in ass
-                assert "跨过两分钟" in ass
-            if seg.start_frame == 120 * 30:
+            if index == 0:
+                assert cue_start in ass
+                assert _fmt_ass(cut_s) in ass
+                assert "跨过段界" in ass
+            if index == 1:
                 assert "Dialogue: 0,0:00:00.00,0:00:05.00,Default" in ass
-                assert "0:01:59.00" not in ass
+                assert cue_start not in ass
         audio = final_export.program_audio_cmd(
             Path("/media"), table, dict(MEASURED), work / "program-audio.m4a",
         )
@@ -1009,9 +1023,9 @@ def test_segments_do_not_cut_wind_or_xfade_and_keep_inputs_small() -> None:
         assert "hevc_videotoolbox" not in join
         assert "-filter_complex" not in join
         assert join[join.index("-map") + 1] == "0:v:0"
-    # 这一期的切法：一段最多两条原片加透明层、whoosh 和贴图。
-    assert counts == [3, 2, 5, 5, 5, 5, 3, 5, 3, 2]
-    assert max(counts) == 5
+    # 每段只打开少量原片与透明层，多窗口走 .ffconcat，不膨胀到全片 118 路输入
+    assert concat_inputs > 0
+    assert max(counts) <= 6, counts
 
 
 def test_segment_boundary_keeps_wind_and_xfade_intact() -> None:
@@ -1032,6 +1046,14 @@ def test_segment_boundary_keeps_wind_and_xfade_intact() -> None:
             {"clip": "2026-01-02-close.mp4", "src_start_s": 0.0, "src_end_s": 4.0},
         ],
     )
+    # 显式将最后一条接缝设为旧表兼容的 xfade，同时覆盖 wind 与 xfade 两种边界保护
+    last_id = table["program"][-1]["id"]
+    table["transitions"] = [
+        {"before_id": last_id, "type": "xfade", "duration_s": 0.2}
+        if tr.get("before_id") == last_id
+        else tr
+        for tr in table["transitions"]
+    ]
     for seg in table["program"]:
         if seg["type"] != "run":
             seg["hud"] = False

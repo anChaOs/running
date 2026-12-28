@@ -31,7 +31,7 @@ def at(hms: str, day: str = "2026-11-11") -> datetime:
 class LogTimelineTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.media = Path(self.tmp.name) / "2026-11-11-slug"
+        self.media = Path(self.tmp.name).resolve() / "2026-11-11-slug"
         self.media.mkdir()
 
     def tearDown(self) -> None:

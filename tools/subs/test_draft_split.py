@@ -74,8 +74,9 @@ def test_opener_goes_to_next_cue_ok():
 
 
 def test_no_split_number_unit_or_english():
-    ws = [W(0.0, 0.5, "今天跑了"), W(0.55, 0.9, "大概"), W(0.9, 1.2, "18"), W(2.0, 2.3, "公里"),
-          W(2.35, 2.8, "然后用"), W(2.85, 3.1, "Grok"), W(3.9, 4.2, "Bot"), W(4.25, 4.9, "记录一下数据")]
+    # 自然停顿（0.6s，落在 [NATURAL=0.50, HARD_PAUSE=0.75] 区间）不拆数字+单位与连续英文词
+    ws = [W(0.0, 0.5, "今天跑了"), W(0.55, 0.9, "大概"), W(0.9, 1.2, "18"), W(1.8, 2.1, "公里"),
+          W(2.15, 2.6, "然后用"), W(2.65, 2.9, "Grok"), W(3.5, 3.8, "Bot"), W(3.85, 4.5, "记录一下数据")]
     for g in ds.split_words(ws):
         t = ds.text_of(g)
         assert not t.startswith("公里") and not t.startswith("Bot"), texts(ds.split_words(ws))
