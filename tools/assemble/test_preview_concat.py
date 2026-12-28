@@ -378,7 +378,7 @@ def test_reject_final_paths() -> None:
 
 def test_missing_hud_preview_fails_without_restack() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         (media / "hud-renders").mkdir()
         (media / f"{D}-run-a.mp4").touch()
         (media / f"{D}-run-b.mp4").touch()
@@ -403,7 +403,7 @@ def test_missing_hud_preview_fails_without_restack() -> None:
 
 def test_missing_close_stats_fails_without_restack() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         (media / "hud-renders").mkdir()
         (media / f"{D}-run-a.mp4").touch()
         (media / "hud-renders" / f"{D}-run-a-hud-preview.mp4").touch()
@@ -415,7 +415,7 @@ def test_missing_close_stats_fails_without_restack() -> None:
 
 def test_leftover_close_stats_without_stills_uses_raw_close() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         (media / f"{D}-run-a.mp4").touch()
@@ -446,7 +446,7 @@ def test_leftover_close_stats_without_stills_uses_raw_close() -> None:
 
 def test_orphan_preview_is_not_a_segment() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         (media / f"{D}-run-a.mp4").touch()
@@ -472,7 +472,7 @@ def _layout(media: Path) -> dict[str, Path]:
 
 def test_concat_copy_keeps_duration_fps_and_pictures() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         paths = _layout(media)
         write_clip(paths["open"], color="blue", dur=1.0)
         write_clip(paths["run_original"], color="green", dur=1.2)
@@ -530,7 +530,7 @@ def test_concat_copy_keeps_duration_fps_and_pictures() -> None:
 
 def test_outlier_is_light_transcoded_and_duration_holds() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         paths = _layout(media)
         write_clip(paths["open"], color="blue", dur=0.6, size="160x120")
         write_clip(paths["run_original"], color="green", dur=1.2)
@@ -558,7 +558,7 @@ def test_outlier_is_light_transcoded_and_duration_holds() -> None:
 
 def test_sixty_fps_sources_become_thirty() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         run = media / f"{D}-run-a.mp4"
@@ -581,7 +581,7 @@ def test_sixty_fps_sources_become_thirty() -> None:
 
 def test_close_stats_is_the_data_segment() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         (media / f"{D}-run-a.mp4").touch()
@@ -618,7 +618,7 @@ def write_hevc(path: Path, *, color: str, dur: float, fps: int, size: str = "320
 
 def test_hevc_open_and_60fps_stats_leave_hud_preview_copied() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         run = media / f"{D}-run-a.mp4"
@@ -690,7 +690,7 @@ def probe_pix_fmt(path: Path) -> str:
 
 def test_real_phone_yuvj420p_ntsc_copies_hud_previews() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         open_path = media / f"{D}-open.mp4"
@@ -743,7 +743,7 @@ def test_real_phone_yuvj420p_ntsc_copies_hud_previews() -> None:
 
 def test_remux_drops_extra_audio_without_reencode() -> None:
     with tempfile.TemporaryDirectory() as td:
-        media = Path(td)
+        media = Path(td).resolve()
         hud = media / "hud-renders"
         hud.mkdir()
         run = media / f"{D}-run-a.mp4"

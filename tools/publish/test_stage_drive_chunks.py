@@ -38,7 +38,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_split_manifest_and_rebuild_digest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "final.mp4"
             data = b"abcdefghijklmnopqrstuvwxyz012345"
             src.write_bytes(data)
@@ -67,7 +67,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_copy_skips_only_digest_match_and_refuses_same_size_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             work = root / "work"
             dest = root / "drive-chunks"
             work.mkdir()
@@ -91,7 +91,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_copy_missing_writes_new_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             work = root / "work"
             dest = root / "drive-chunks"
             work.mkdir()
@@ -104,7 +104,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_split_rejects_source_inside_work_dir(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             work = root / "work"
             src = work / "source.bin"
             work.mkdir()
@@ -114,7 +114,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_split_write_error_removes_unique_partial(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "source.bin"
             work = root / "work"
             src.write_bytes(b"0123456789")
@@ -127,7 +127,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_symlink_paths_are_rejected_without_touching_target(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             outside = root / "outside.bin"
             outside.write_bytes(b"keep")
             src = root / "source.bin"
@@ -173,7 +173,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_racing_destination_is_never_overwritten(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "source.bin"
             dest = root / "dest"
             src.write_bytes(b"source")
@@ -204,7 +204,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_copy_falls_back_when_hardlink_is_unsupported(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             dest = root / "drive"
             dest.mkdir()
             fresh = root / "chunk-00"
@@ -231,7 +231,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_exclusive_copy_failure_removes_only_the_file_it_created(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            dest = Path(td) / "drive"
+            dest = Path(td).resolve() / "drive"
             dest.mkdir()
             directory = sdc._open_dir(dest, "destination", create=True)
             try:
@@ -253,7 +253,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_drive_folder_accepts_google_drive_symlink_and_rejects_escape(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             home = root / "home"
             home.mkdir()
             account = root / "real-account"
@@ -292,7 +292,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_held_directory_fd_ignores_parent_symlink_swap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             outside = root / "outside"
             outside.mkdir()
             src = root / "source.bin"
@@ -339,7 +339,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_failed_republish_does_not_leave_mixed_generation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "source.bin"
             work = root / "work"
             old = b"aaaaaaaaaa"
@@ -389,22 +389,22 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_split_only_rejects_dest_and_drive_folder_together(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            src = Path(td) / "source.bin"
+            src = Path(td).resolve() / "source.bin"
             src.write_bytes(b"source")
             with self.assertRaisesRegex(SystemExit, "only one"):
                 sdc.main([
                     "--src", str(src),
                     "--split-only",
-                    "--dest", str(Path(td) / "dest"),
+                    "--dest", str(Path(td).resolve() / "dest"),
                     "--drive-folder", "跑步成片/chunks",
                 ])
-            self.assertFalse((Path(td) / "yt-drive-chunks").exists())
+            self.assertFalse((Path(td).resolve() / "yt-drive-chunks").exists())
 
     def test_resolve_dest_rejects_escape_relative_and_symlink_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "drive-root"
+            root = Path(td).resolve() / "drive-root"
             root.mkdir()
-            outside = Path(td) / "outside"
+            outside = Path(td).resolve() / "outside"
             outside.mkdir()
             with mock.patch.object(sdc, "find_drive_roots", return_value=[root]):
                 with self.assertRaisesRegex(SystemExit, "must not contain"):
@@ -417,7 +417,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_main_reports_destination_file_and_rejects_newline_source(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "source.bin"
             src.write_bytes(b"source")
             dest_file = root / "not-a-directory"
@@ -436,7 +436,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_source_change_during_split_fails_before_publishing_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "source.bin"
             work = root / "work"
             src.write_bytes(b"0123456789abcdefghij")
@@ -460,7 +460,7 @@ class StageDriveChunksTest(unittest.TestCase):
 
     def test_reassembled_chunks_match_source_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             src = root / "source with spaces.bin"
             data = b"a" * 17 + b"b" * 13
             src.write_bytes(data)
