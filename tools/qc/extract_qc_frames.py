@@ -293,7 +293,10 @@ def build_contact_sheet(
         sheet.paste(tile, (x, y))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out_path, quality=90)
+    if out_path.suffix.lower() in {".jpg", ".jpeg"}:
+        sheet.save(out_path, quality=90, subsampling=0)
+    else:
+        sheet.save(out_path)
     return out_path
 
 
@@ -304,9 +307,14 @@ def _find_final_video(media_dir: Path, explicit: str | None) -> Path:
             raise SystemExit(f"找不到成片视频：{p}")
         return p
     cands = sorted(media_dir.glob("*-run-final.mp4"))
-    if not cands:
-        raise SystemExit(f"{media_dir} 下找不到 *-run-final.mp4，请用 --video 指定")
-    return cands[-1]
+    if cands:
+        return cands[-1]
+    upload_dir = media_dir / "upload"
+    if upload_dir.is_dir():
+        up_cands = sorted(upload_dir.glob("*.mp4"))
+        if up_cands:
+            return up_cands[-1]
+    raise SystemExit(f"{media_dir} 下找不到 *-run-final.mp4 或 upload/*.mp4，请用 --video 指定")
 
 
 def _find_subtitles(table: dict, episode_dir: str | None) -> Path | None:

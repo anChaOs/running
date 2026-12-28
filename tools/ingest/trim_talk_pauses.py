@@ -8,6 +8,8 @@ HUD preview 出完后再剪 hud-renders/*-hud-preview.mp4。
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
+import json
 import os
 import re
 import shutil
@@ -21,6 +23,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import media_layout  # noqa: E402
 import program_edl as edl  # noqa: E402
 import todo_list  # noqa: E402
+
+TOOLS_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_FONT = TOOLS_DIR / "hud/fonts/SourceHanSansSC-Heavy.otf"
+DEFAULT_LONG_CUT_MIN_S = 2.5
+SHEET_TILE_W = 640
+SHEET_TILE_H = 360
+SHEET_BANNER_H = 52
+SHEET_PAD = 14
 
 
 # 检测做在人声频段上，全频能量会把风和车当成「还在说话」
@@ -154,33 +164,68 @@ def mid_gaps(
     return gaps
 
 
-def parse_protect(specs: list[str]) -> list[tuple[float, float]]:
-    """Parse --protect values: repeatable and/or comma-separated START-END seconds."""
-    ranges: list[tuple[float, float]] = []
+def parse_protect_scoped(specs: list[str]) -> tuple[list[tuple[float, float]], list[tuple[str, float, float]]]:
+    """Parse --protect values: global START-END or clip-scoped CLIP:START-END seconds."""
+    global_ranges: list[tuple[float, float]] = []
+    scoped_ranges: list[tuple[str, float, float]] = []
     for spec in specs:
         for part in spec.split(","):
             part = part.strip()
             if not part:
                 continue
-            if "-" not in part:
+            scope: str | None = None
+            range_part = part
+            if ":" in part:
+                maybe_scope, rest = part.rsplit(":", 1)
+                if "-" in rest:
+                    scope = maybe_scope.strip()
+                    range_part = rest.strip()
+            if "-" not in range_part:
                 raise SystemExit(
-                    f"bad --protect {part!r}: want START-END seconds, e.g. 12.0-18.5"
+                    f"bad --protect {part!r}: want START-END or CLIP:START-END seconds, e.g. 12.0-18.5"
                 )
-            left, right = part.split("-", 1)
+            left, right = range_part.split("-", 1)
             try:
                 start = float(left.strip())
                 end = float(right.strip())
             except ValueError as exc:
                 raise SystemExit(
-                    f"bad --protect {part!r}: want START-END seconds, e.g. 12.0-18.5"
+                    f"bad --protect {part!r}: want START-END or CLIP:START-END seconds, e.g. 12.0-18.5"
                 ) from exc
             if end <= start:
                 raise SystemExit(f"bad --protect {part!r}: end must be > start")
             if start < 0:
                 raise SystemExit(f"bad --protect {part!r}: start must be >= 0")
-            ranges.append((start, end))
-    ranges.sort()
-    return ranges
+            if scope:
+                scoped_ranges.append((scope, start, end))
+            else:
+                global_ranges.append((start, end))
+    global_ranges.sort()
+    scoped_ranges.sort()
+    return global_ranges, scoped_ranges
+
+
+def parse_protect(specs: list[str]) -> list[tuple[float, float]]:
+    """Parse --protect values: repeatable and/or comma-separated START-END seconds."""
+    global_ranges, _scoped = parse_protect_scoped(specs)
+    return global_ranges
+
+
+def protect_for_clip(
+    clip: Path,
+    global_ranges: list[tuple[float, float]],
+    scoped_ranges: list[tuple[str, float, float]],
+) -> list[tuple[float, float]]:
+    """Return effective protect ranges for a single clip (global + matching clip-scoped)."""
+    out = list(global_ranges)
+    name_l = clip.name.lower()
+    stem_l = clip.stem.lower()
+    for scope, start, end in scoped_ranges:
+        sc_l = scope.lower()
+        if sc_l in (name_l, stem_l) or stem_l.endswith(f"-{sc_l}"):
+            out.append((start, end))
+    out.sort()
+    return out
 
 
 def gap_intersects_protect(
@@ -528,6 +573,196 @@ def record_keeps(media_dir: Path, plans: list[dict]) -> None:
         raise SystemExit(f"keeps recorded but todo was not updated: {exc}") from None
 
 
+@dataclass(frozen=True)
+class LongCut:
+    clip: str
+    source: str
+    gap_start_s: float
+    gap_end_s: float
+    cut_start_s: float
+    cut_end_s: float
+    mid_s: float
+    gap_dur_s: float
+    removed_s: float
+    protect_arg: str
+
+
+def _fmt_clock(t: float) -> str:
+    t = max(0.0, float(t))
+    m, s = divmod(t, 60.0)
+    return f"{int(m):02d}:{s:05.2f}"
+
+
+def collect_long_cuts(plans: list[dict], *, min_gap_s: float = DEFAULT_LONG_CUT_MIN_S) -> list[LongCut]:
+    """从各 clip 剪辑计划中筛出达到门槛且实际裁去画面的长停顿，按片名与时间排序。"""
+    cuts: list[LongCut] = []
+    for plan in plans:
+        clip_path = Path(plan["path"])
+        src_path = Path(plan.get("source") or plan["path"])
+        keep_gap = float(plan.get("keep_gap", GAP_SAFETY))
+        for a, b in plan.get("outliers") or []:
+            gap_dur = float(b) - float(a)
+            if gap_dur < min_gap_s:
+                continue
+            left = min(keep_gap, gap_dur)
+            right = min(HEAD_TAIL, gap_dur)
+            if left + right >= gap_dur - 0.05:
+                continue
+            cut_a = float(a) + left
+            cut_b = float(b) - right
+            removed = cut_b - cut_a
+            if removed <= 0.05:
+                continue
+            cuts.append(
+                LongCut(
+                    clip=clip_path.name,
+                    source=str(src_path),
+                    gap_start_s=round(float(a), 3),
+                    gap_end_s=round(float(b), 3),
+                    cut_start_s=round(cut_a, 3),
+                    cut_end_s=round(cut_b, 3),
+                    mid_s=round((cut_a + cut_b) / 2.0, 3),
+                    gap_dur_s=round(gap_dur, 3),
+                    removed_s=round(removed, 3),
+                    protect_arg=f"{clip_path.stem}:{float(a):.1f}-{float(b):.1f}",
+                )
+            )
+    return cuts
+
+
+def extract_long_cut_frames(cuts: list[LongCut], out_dir: Path) -> list[tuple[LongCut, Path]]:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise SystemExit("找不到 ffmpeg，无法抽长停顿帧")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    items: list[tuple[LongCut, Path]] = []
+    for idx, cut in enumerate(cuts, 1):
+        stem = Path(cut.clip).stem
+        dst = out_dir / f"longcut-{idx:02d}-{stem}-{int(cut.mid_s):04d}s.jpg"
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{cut.mid_s:.3f}",
+                "-i",
+                cut.source,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(dst),
+            ],
+            check=True,
+        )
+        if not dst.is_file():
+            raise RuntimeError(f"ffmpeg did not output frame for {cut.clip} at {cut.mid_s:.3f}s")
+        items.append((cut, dst))
+    return items
+
+
+def build_long_cuts_sheet(
+    items: list[tuple[LongCut, Path]],
+    out_path: Path,
+    *,
+    cols: int = 2,
+    tile_w: int = SHEET_TILE_W,
+    tile_h: int = SHEET_TILE_H,
+) -> Path:
+    if not items:
+        raise ValueError("no long cuts to build contact sheet")
+    from PIL import Image, ImageDraw, ImageFont
+
+    def _font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+        if DEFAULT_FONT.is_file():
+            return ImageFont.truetype(str(DEFAULT_FONT), size)
+        return ImageFont.load_default()
+
+    n_cols = max(1, min(cols, len(items)))
+    n_rows = (len(items) + n_cols - 1) // n_cols
+    cell_h = SHEET_BANNER_H + tile_h
+    sheet_w = SHEET_PAD + n_cols * (tile_w + SHEET_PAD)
+    sheet_h = SHEET_PAD + n_rows * (cell_h + SHEET_PAD)
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 20, 24))
+    f_head = _font(16)
+    f_sub = _font(13)
+
+    for idx, (cut, img_path) in enumerate(items):
+        r, c = divmod(idx, n_cols)
+        x = SHEET_PAD + c * (tile_w + SHEET_PAD)
+        y = SHEET_PAD + r * (cell_h + SHEET_PAD)
+        tile = Image.new("RGB", (tile_w, cell_h), (34, 38, 46))
+        td = ImageDraw.Draw(tile)
+        head = f"#{idx + 1:02d} {cut.clip} [{_fmt_clock(cut.gap_start_s)}–{_fmt_clock(cut.gap_end_s)}]"
+        sub = f"停顿 {cut.gap_dur_s:.2f}s（裁去 {cut.removed_s:.2f}s，中点 {_fmt_clock(cut.mid_s)}）· --protect {cut.protect_arg}"
+        td.text((10, 6), head, font=f_head, fill=(246, 239, 228))
+        td.text((10, 29), sub, font=f_sub, fill=(224, 198, 166))
+        with Image.open(img_path) as raw_frame:
+            frame = raw_frame.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS)
+        tile.paste(frame, (0, SHEET_BANNER_H))
+        sheet.paste(tile, (x, y))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.suffix.lower() in {".jpg", ".jpeg"}:
+        sheet.save(out_path, quality=90, subsampling=0)
+    else:
+        sheet.save(out_path)
+    return out_path
+
+
+def _validate_inspect_out(sheet_path: Path) -> None:
+    if sheet_path.exists() and sheet_path.is_dir():
+        raise SystemExit(f"--inspect-out 不能是目录：{sheet_path}")
+    if sheet_path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+        raise SystemExit(f"--inspect-out 需要图片后缀（.jpg/.png/.webp）：{sheet_path}")
+
+
+def inspect_long_cuts(
+    media_dir: Path,
+    plans: list[dict],
+    *,
+    min_gap_s: float = DEFAULT_LONG_CUT_MIN_S,
+    out_path: Path | None = None,
+) -> Path | None:
+    sheet_path = out_path.expanduser().resolve() if out_path else (media_dir / "qc" / "long-cuts-sheet.jpg")
+    _validate_inspect_out(sheet_path)
+    frames_dir = sheet_path.with_name(f"{sheet_path.stem}-frames")
+    plan_json = sheet_path.with_name(f"{sheet_path.stem}-plan.json")
+
+    cuts = collect_long_cuts(plans, min_gap_s=min_gap_s)
+    if not cuts:
+        # 清理上次遗留的旧图/旧帧，避免复跑 --protect 后误读旧审校结果
+        sheet_path.unlink(missing_ok=True)
+        plan_json.unlink(missing_ok=True)
+        if frames_dir.is_dir():
+            shutil.rmtree(frames_dir, ignore_errors=True)
+        print(f"long-cuts: 没有 >= {min_gap_s:.2f}s 的被切长停顿，无需抽帧审校")
+        return None
+    try:
+        import PIL  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit("缺少 Pillow（PIL），无法生成长停顿审校拼图，请用项目 venv Python 运行") from exc
+
+    if frames_dir.is_dir():
+        shutil.rmtree(frames_dir, ignore_errors=True)
+    extracted = extract_long_cut_frames(cuts, frames_dir)
+    build_long_cuts_sheet(extracted, sheet_path)
+    plan_json.write_text(
+        json.dumps([asdict(c) for c in cuts], ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"long-cuts: 抽帧 {len(cuts)} 处（>= {min_gap_s:.2f}s）-> {sheet_path}")
+    for idx, c in enumerate(cuts, 1):
+        print(
+            f"  #{idx:02d} {c.clip}  {_fmt_clock(c.gap_start_s)}–{_fmt_clock(c.gap_end_s)}"
+            f"  (停顿 {c.gap_dur_s:.2f}s / 裁去 {c.removed_s:.2f}s)  --protect {c.protect_arg}"
+        )
+    return sheet_path
+
+
 def apply_clip(plan: dict, dry_run: bool) -> None:
     clip: Path = plan["path"]
     outliers: list[tuple[float, float]] = plan["outliers"]
@@ -565,6 +800,7 @@ def apply_clip(plan: dict, dry_run: bool) -> None:
     if not raw.exists():
         shutil.move(str(clip), str(raw))
     src = raw if raw.exists() else clip
+    plan["source"] = src
     tmp = clip.with_name(clip.stem + "-trimtmp" + clip.suffix)
     encode_keep(src, tmp, plan["windows"])
     tmp.replace(clip)
@@ -620,6 +856,25 @@ def main() -> int:
             "they stay fully in the keep windows."
         ),
     )
+    parser.add_argument(
+        "--inspect-long-cuts",
+        action="store_true",
+        help=(
+            f"Extract midpoint frames of cut pauses >= --long-cut-min (default {DEFAULT_LONG_CUT_MIN_S}s) "
+            "into a labeled contact sheet for visual review (e.g. spotting gel/watch/scenery pauses)."
+        ),
+    )
+    parser.add_argument(
+        "--long-cut-min",
+        type=float,
+        default=DEFAULT_LONG_CUT_MIN_S,
+        help=f"Minimum pause length in seconds for --inspect-long-cuts (default {DEFAULT_LONG_CUT_MIN_S}).",
+    )
+    parser.add_argument(
+        "--inspect-out",
+        default=None,
+        help="Optional output path for --inspect-long-cuts contact sheet (default <media-dir>/qc/long-cuts-sheet.jpg).",
+    )
     args = parser.parse_args()
     media_dir = Path(args.media_dir).expanduser().resolve()
     targets = {part.strip() for part in args.targets.split(",") if part.strip()}
@@ -645,22 +900,26 @@ def main() -> int:
         f"keep_lead_silence={keep_lead}"
     )
     vad_model = Path(args.vad_model).expanduser()
-    protect = parse_protect(args.protect)
-    if protect:
+    global_protect, scoped_protect = parse_protect_scoped(args.protect)
+    if global_protect or scoped_protect:
+        parts_desc = [f"{a:.3f}-{b:.3f}" for a, b in global_protect] + [
+            f"{sc}:{a:.3f}-{b:.3f}" for sc, a, b in scoped_protect
+        ]
         print(
             "protect: "
-            + ", ".join(f"{a:.3f}-{b:.3f}" for a, b in protect)
+            + ", ".join(parts_desc)
             + " (intersecting mid-gaps skipped for mean/outlier, kept in full)"
         )
     plans = []
     for clip in clips:
         source = raw_path(clip) if raw_path(clip).exists() else clip
+        clip_protect = protect_for_clip(clip, global_protect, scoped_protect)
         plan = plan_clip(
             source,
             speech_detect=args.speech_detect,
             vad_model=vad_model,
             keep_lead_silence=keep_lead,
-            protect=protect,
+            protect=clip_protect,
         )
         plan["path"] = clip
         plan["source"] = source
@@ -677,9 +936,23 @@ def main() -> int:
                 )
             apply_clip(plan, dry_run=True)
         record_keeps(media_dir, plans)
+        if args.inspect_long_cuts:
+            inspect_long_cuts(
+                media_dir,
+                plans,
+                min_gap_s=args.long_cut_min,
+                out_path=Path(args.inspect_out) if args.inspect_out else None,
+            )
         return 0
     for plan in plans:
         apply_clip(plan, dry_run=dry_run)
+    if args.inspect_long_cuts:
+        inspect_long_cuts(
+            media_dir,
+            plans,
+            min_gap_s=args.long_cut_min,
+            out_path=Path(args.inspect_out) if args.inspect_out else None,
+        )
     return 0
 
 

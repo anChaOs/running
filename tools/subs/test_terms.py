@@ -53,10 +53,11 @@ def test_ensure_wav_from_mp4():
     if not shutil.which("ffmpeg"):
         return
     with tempfile.TemporaryDirectory() as d:
-        mp4 = Path(d) / "x-run-final.mp4"
+        root = Path(d).resolve()
+        mp4 = root / "x-run-final.mp4"
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=1", str(mp4)], check=True)
         wav = sc.ensure_wav(mp4)
-        assert wav == Path(d) / "asr" / "x-run-final.wav" and wav.is_file()
+        assert wav == root / "asr" / "x-run-final.wav" and wav.is_file()
         assert sc.ensure_wav(mp4) == wav  # 第二次复用
 
 
@@ -67,7 +68,7 @@ def test_ensure_wav_from_edl():
     if not shutil.which("ffmpeg"):
         return
     with tempfile.TemporaryDirectory() as d:
-        root = Path(d)
+        root = Path(d).resolve()
         raw = root / "raw"
         prev = root / "preview"
         raw.mkdir()

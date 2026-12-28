@@ -50,7 +50,7 @@ description: 把手机未重命名导出（VID_*.mp4、DCIM）收进 ~/Movies/ru
      --record \
      --targets open,close,run
    ```
-   算法门槛在脚本内，只调脚本看退出码；跑完核对 `logs/todo.md`（`edl: done`）。
+   算法门槛在脚本内，只调脚本看退出码；需视觉核查被切掉的动作停顿（掏胶/看表/风景）时加 `--inspect-long-cuts` 抽帧看图，再用 `--protect [clip:]START-END` 护住重记；跑完核对 `logs/todo.md`（`edl: done`）。
 
 ## 完成与下一步
 

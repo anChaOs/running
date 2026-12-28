@@ -1,7 +1,8 @@
 # tools
 
 - `media_layout.py`：新期默认分类媒体目录（`raw/`、`data/`、`stills/`、`covers/`、`preview/`、`upload/`、`logs/`）路径解析与旧平铺期兼容层。
-- `ingest/`：手机 `VID_` / FIT 收进素材目录并命名。
+- `ingest/`：手机 `VID_` / FIT 收进素材目录并命名；`trim_talk_pauses.py` 句间刀入表并支持 `--inspect-long-cuts` 长停顿抽帧审校。
+- `audio/`：声明式分层音频管线（DF3 温和压大车 + 词级保护柔化吸鼻 + 动效卡片提示音 + 多段章节 BGM 编排与 `.bgm/` 零版权器乐曲库 + 两遍响度，支持 `--no-bgm` / `--no-card-sfx`）。
 - `hud/`：用 FIT 给跑中素材叠配速、心率、距离、地图、天气。成片先 `--record-only` 记进时间表；冻结后 `--prep-alpha` 按留下的区间直接画透明层，不写 `hud-renders/keeps/`。8 核机器加 `-j 6`（默认 2）。同一条原片加载一次 FIT，再按窗口写出各自的 alpha。
 - `subs/`：多模态原生听音频出初稿（`multimodal_subs.py`，默认 `gemini-4-hydrogen-medium`，支持自定义模型）、离线 Whisper 初稿与拼音锁护栏（`draft_subs.py` / `refine_subs.py`）、改字后强制对齐（`force_align.py`）、质检门（`check_subs.py`）、txt 收成外挂 SRT/ASS 生成物。
 - `assemble/preview_episode.py`：有 `logs/program.json` 时按时间表写 mpv EDL 审片清单，不拼预览成片。没有这张表时才拼接已渲 HUD 片段。不生成最终成片，不从原片和 alpha 重压。

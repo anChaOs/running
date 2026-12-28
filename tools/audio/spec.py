@@ -52,7 +52,14 @@ DEFAULT_AUDIO_SECTION: dict[str, Any] = {
                     "min_hf_ratio": 0.60,
                     "warn_ratio": 0.20,
                 },
-                {"name": "sfx", "enabled": True, "whoosh_volume": 0.95},
+                {
+                    "name": "sfx",
+                    "enabled": True,
+                    "whoosh_volume": 0.95,
+                    "card_sfx_enabled": True,
+                    "card_sfx_volume": 0.22,
+                    "card_sfx_speech_duck_db": -3.5,
+                },
                 {
                     "name": "bgm",
                     "enabled": False,
@@ -138,6 +145,27 @@ class AudioPipelineSpec:
         raw = json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AudioPipelineSpec:
+        raw_stages = data.get("stages")
+        if not isinstance(raw_stages, list):
+            raise ValueError("Invalid audio spec dict: missing stages list")
+        stages: list[StageSpec] = []
+        for item in raw_stages:
+            if not isinstance(item, dict) or "name" not in item:
+                raise ValueError("Invalid stage entry in audio spec dict")
+            s = copy.deepcopy(item)
+            name = str(s.pop("name"))
+            enabled = bool(s.pop("enabled", True))
+            stages.append(StageSpec(name=name, enabled=enabled, params=s))
+        return cls(
+            profile=str(data.get("profile") or "outdoor-run"),
+            description=str(data.get("description") or ""),
+            stages=tuple(stages),
+            sample_rate=int(data.get("sample_rate", 48000)),
+            abitrate=str(data.get("abitrate", "192k")),
+        )
+
 
 def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
@@ -214,10 +242,13 @@ def load_audio_spec(
     no_denoise: bool = False,
     no_de_sniffle: bool = False,
     atten_lim_db: float | None = None,
+    no_card_sfx: bool = False,
+    no_bgm: bool = False,
     bgm_path: str | Path | None = None,
     bgm_lufs: float | None = None,
     bgm_start_s: float | None = None,
     bgm_duck_db: float | None = None,
+    bgm_segments: list[dict[str, Any]] | None = None,
 ) -> AudioPipelineSpec:
     root = _read_root(spec_path)
     section = _audio_section(root)
@@ -246,18 +277,41 @@ def load_audio_spec(
                 s["atten_lim_db"] = float(atten_lim_db)
         if name == "de_event" and no_de_sniffle:
             enabled = False
+        if name == "sfx":
+            s.setdefault("card_sfx_enabled", True)
+            s.setdefault("card_sfx_volume", 0.22)
+            s.setdefault("card_sfx_speech_duck_db", -3.5)
+            if no_card_sfx:
+                s["card_sfx_enabled"] = False
         if name == "bgm":
-            if bgm_path is not None:
-                enabled = True
-                s["path"] = str(Path(bgm_path).expanduser().resolve())
-            if bgm_start_s is not None:
-                s["start_s"] = float(bgm_start_s)
-                if bgm_lufs is None:
-                    s["target_lufs"] = float(s.get("segment_target_lufs", -18.5))
-            if bgm_lufs is not None:
-                s["target_lufs"] = float(bgm_lufs)
-            if bgm_duck_db is not None:
-                s["duck_db"] = float(bgm_duck_db)
+            if no_bgm:
+                enabled = False
+                s["path"] = None
+                s.pop("segments", None)
+            else:
+                if bgm_segments is not None and len(bgm_segments) > 0:
+                    if bgm_path is not None:
+                        raise ValueError("Cannot combine --bgm with multi-segment --bgm-plan/--bgm-auto; choose one")
+                    enabled = True
+                    segs = copy.deepcopy(bgm_segments)
+                    for seg in segs:
+                        if bgm_lufs is not None:
+                            seg["target_lufs"] = float(bgm_lufs)
+                        if bgm_duck_db is not None:
+                            seg["duck_db"] = float(bgm_duck_db)
+                    s["segments"] = segs
+                    s["path"] = None
+                elif bgm_path is not None:
+                    enabled = True
+                    s["path"] = str(Path(bgm_path).expanduser().resolve())
+                if bgm_start_s is not None:
+                    s["start_s"] = float(bgm_start_s)
+                    if bgm_lufs is None:
+                        s["target_lufs"] = float(s.get("segment_target_lufs", -18.5))
+                if bgm_lufs is not None:
+                    s["target_lufs"] = float(bgm_lufs)
+                if bgm_duck_db is not None:
+                    s["duck_db"] = float(bgm_duck_db)
         stages.append(StageSpec(name=name, enabled=enabled, params=s))
 
     return AudioPipelineSpec(

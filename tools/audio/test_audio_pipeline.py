@@ -577,6 +577,311 @@ def test_segment_bgm_spec_defaults_soft_knee_and_ramps() -> None:
         assert rms_mid / rms_before < 0.65, f"Ambient tuck did not settle: {rms_mid / rms_before:.3f}"
 
 
+def test_card_sfx_mixing_speech_ducking_and_toggle() -> None:
+    from audio.stages import run_sfx_stage
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        sr = 48000
+        dur_s = 5.0
+        n = sr * int(dur_s)
+        in_wav = root / "silence.wav"
+        raw = root / "in.f32"
+        np.zeros((n, 2), dtype=np.float32).tofile(str(raw))
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(raw), "-c:a", "pcm_s24le", str(in_wav)],
+            check=True,
+        )
+        words_file = root / "words.json"
+        # Card #1 at 1.0s (quiet gap), Card #2 at 3.0s (inside speech [2.8, 3.4]), stats at 2.0s (ignored), muted graphic at 4.0s (ignored)
+        words_file.write_text(json.dumps([[2.8, 3.4]]), encoding="utf-8")
+        table = {
+            "program": [],
+            "transitions": [],
+            "overlays": [
+                {"asset": "overlays/c1.mov", "role": "graphic", "program_start_s": 1.0, "program_end_s": 2.0},
+                {"asset": "data/stats-01.jpg", "role": "stats", "program_start_s": 2.0, "program_end_s": 2.5},
+                {"asset": "overlays/c2.mov", "role": "graphic", "program_start_s": 3.0, "program_end_s": 4.0},
+                {"asset": "overlays/c3.mov", "role": "graphic", "program_start_s": 4.0, "program_end_s": 4.5, "sfx": False},
+            ],
+        }
+        ctx = AudioContext(
+            media_dir=root,
+            table=table,
+            fps=30,
+            sample_rate=sr,
+            abitrate="192k",
+            cache_dir=root,
+            program_sig="cardsig",
+            words_path=words_file,
+            words_sig="wsig",
+        )
+        assert ctx.card_cue_times_s() == [1.0, 3.0], ctx.card_cue_times_s()
+
+        # Enabled: mixes both graphic cues, ducking the speech-overlapping cue by ~3.5 dB
+        out_on = root / "sfx_on.wav"
+        res_on = run_sfx_stage(in_wav, out_on, ctx, load_audio_spec("outdoor-run").stage("sfx").params)
+        assert res_on.metrics["card_sfx_count"] == 2
+        assert res_on.metrics["card_cue_times_s"] == [1.0, 3.0]
+        raw_out = root / "out_on.f32"
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-i", str(out_on), "-ac", "2", "-ar", str(sr), "-f", "f32le", "-c:a", "pcm_f32le", str(raw_out)],
+            check=True,
+        )
+        pcm = np.fromfile(str(raw_out), dtype=np.float32).reshape(-1, 2)
+        rms = lambda t0, t1: float(np.sqrt(np.mean(pcm[int(t0 * sr) : int(t1 * sr)] ** 2)))
+        r_c1 = rms(1.0, 1.09)
+        r_stats = rms(2.0, 2.09)
+        r_c2 = rms(3.0, 3.09)
+        r_muted = rms(4.0, 4.09)
+        assert r_c1 > 0.005, r_c1
+        assert r_stats < 1e-6 and r_muted < 1e-6, (r_stats, r_muted)
+        diff_db = 20.0 * np.log10((r_c2 + 1e-12) / (r_c1 + 1e-12))
+        assert -4.2 <= diff_db <= -2.8, f"Expected ~-3.5dB speech duck on card sfx, got {diff_db:.2f} dB"
+
+        # Disabled via --no-card-sfx
+        spec_off = load_audio_spec("outdoor-run", no_card_sfx=True)
+        out_off = root / "sfx_off.wav"
+        res_off = run_sfx_stage(in_wav, out_off, ctx, spec_off.stage("sfx").params)
+        assert res_off.metrics["card_sfx_count"] == 0
+
+
+def test_bgm_library_chapter_plan_multi_segment_and_no_bgm() -> None:
+    from audio import bgm_library
+    from audio.stages import run_bgm_stage
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        sr = 48000
+        bgm_dir = root / ".bgm"
+        bgm_dir.mkdir()
+
+        def _write_tone(path: Path, freq: float, dur_s: float) -> None:
+            t = np.arange(int(sr * dur_s), dtype=np.float32) / sr
+            sig = (0.18 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+            raw = root / f"{path.stem}.f32"
+            np.column_stack([sig, sig]).tofile(str(raw))
+            subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(raw), "-c:a", "pcm_s24le", str(path)],
+                check=True,
+            )
+
+        _write_tone(bgm_dir / "easy-loop.wav", 260.0, 4.0)
+        _write_tone(bgm_dir / "deep-loop.wav", 220.0, 4.0)
+        _write_tone(bgm_dir / "int-loop.wav", 300.0, 4.0)
+        _write_tone(bgm_dir / "outro-loop.wav", 330.0, 4.0)
+        _write_tone(bgm_dir / "outro-tail.wav", 330.0, 2.0)
+
+        (bgm_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "tracks": [
+                        {"id": "easy-1", "mood": "easy-run", "file": "easy-loop.wav", "bpm": 90, "loop_bar_s": 2.0},
+                        {"id": "deep-1", "mood": "deep-talk", "file": "deep-loop.wav", "bpm": 114, "loop_bar_s": 2.0},
+                        {"id": "int-1", "mood": "interval-race", "file": "int-loop.wav", "bpm": 134, "loop_bar_s": 2.0},
+                        {"id": "outro-1", "mood": "outro-uplift", "file": "outro-loop.wav", "tail_file": "outro-tail.wav", "bpm": 96, "loop_bar_s": 2.0},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # Build a 120s episode timeline: open (30s) + run-a (65s) + close (25s)
+        table = edl.empty_program("2026-12-28-bgm-demo")
+        edl.upsert_keeps(
+            table,
+            [
+                {"clip": "raw/2026-12-28-open.mp4", "src_start_s": 0.0, "src_end_s": 30.0},
+                {"clip": "raw/2026-12-28-run-a.mp4", "src_start_s": 0.0, "src_end_s": 65.0},
+                {"clip": "raw/2026-12-28-close.mp4", "src_start_s": 0.0, "src_end_s": 25.0},
+            ],
+        )
+
+        story = bgm_library.build_chapter_bgm_plan(table, recipe="story", bgm_dir=bgm_dir)
+        assert [s["label"] for s in story] == ["intro", "outro"], story
+        assert abs(story[0]["end_s"] - 30.0) < 0.05, story[0]
+        assert abs(story[1]["start_s"] - 95.0) < 0.05 and abs(story[1]["end_s"] - 120.0) < 0.05, story[1]
+        assert story[1]["preserve_tail"] is True and story[1]["align_end"] is True
+
+        steady = bgm_library.build_chapter_bgm_plan(table, recipe="steady", bgm_dir=bgm_dir)
+        assert [s["label"] for s in steady] == ["intro", "body-bed", "outro"], steady
+
+        interval = bgm_library.build_chapter_bgm_plan(table, recipe="interval", bgm_dir=bgm_dir)
+        assert [s["label"] for s in interval] == ["intro", "interval-drive", "outro"], interval
+
+        # --no-bgm overrides both single-file bgm and multi-segment plan
+        spec_no = load_audio_spec("outdoor-run", bgm_path=bgm_dir / "easy-loop.wav", bgm_segments=story, no_bgm=True)
+        assert spec_no.stage("bgm").enabled is False
+        assert "segments" not in spec_no.stage("bgm").params
+
+        # --bgm-lufs and --bgm-duck-db propagate into multi-segment entries
+        spec_ovr = load_audio_spec("outdoor-run", bgm_segments=story, bgm_lufs=-31.0, bgm_duck_db=-9.0)
+        for seg in spec_ovr.stage("bgm").params["segments"]:
+            assert seg["target_lufs"] == -31.0 and seg["duck_db"] == -9.0
+
+        # Overlapping segments and positive duck_db are rejected cleanly
+        try:
+            bgm_library.resolve_bgm_plan(
+                [
+                    {"mood": "easy-run", "start_s": 0.0, "end_s": 10.0},
+                    {"mood": "outro-uplift", "start_s": 8.0, "end_s": 15.0},
+                ],
+                bgm_dir=bgm_dir,
+            )
+        except ValueError as exc:
+            assert "Overlapping" in str(exc)
+        else:
+            raise AssertionError("Overlapping BGM segments should fail")
+
+        try:
+            bgm_library.resolve_bgm_plan([{"mood": "easy-run", "start_s": 0.0, "end_s": 5.0, "duck_db": 3.0}], bgm_dir=bgm_dir)
+        except ValueError as exc:
+            assert "duck_db" in str(exc)
+        else:
+            raise AssertionError("Positive duck_db should fail")
+
+        # Real multi-segment mixing test on 14s silent base: intro [0, 5] + quiet gap [5, 8] + outro [8, 14] with tail & speech duck at [1.5, 3.0]
+        base_wav = root / "base.wav"
+        raw = root / "base.f32"
+        np.zeros((sr * 14, 2), dtype=np.float32).tofile(str(raw))
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(raw), "-c:a", "pcm_s24le", str(base_wav)],
+            check=True,
+        )
+        words_file = root / "words.json"
+        words_file.write_text(json.dumps([[1.5, 3.0]]), encoding="utf-8")
+        plan_file = root / "bgm-plan.json"
+        plan_file.write_text(
+            json.dumps(
+                {
+                    "segments": [
+                        {"label": "intro", "mood": "easy-run", "start_s": 0.0, "end_s": 5.0, "target_lufs": -24.0, "duck_db": -8.0, "fade_in_s": 0.4, "fade_out_s": 0.4},
+                        {"label": "outro", "mood": "outro-uplift", "start_s": 8.0, "end_s": 14.0, "target_lufs": -24.0, "duck_db": -6.0, "fade_in_s": 0.4, "preserve_tail": True},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        resolved = bgm_library.resolve_bgm_plan(plan_file, bgm_dir=bgm_dir)
+        spec_multi = load_audio_spec("outdoor-run", bgm_segments=resolved)
+        ctx = AudioContext(
+            media_dir=root, table=table, fps=30, sample_rate=sr, abitrate="192k",
+            cache_dir=root, program_sig="multisig", words_path=words_file, words_sig="wsig",
+        )
+        out_wav = root / "mixed.wav"
+        res = run_bgm_stage(base_wav, out_wav, ctx, spec_multi.stage("bgm").params)
+        assert res.metrics["mode"] == "multi-segment"
+        assert res.metrics["segment_count"] == 2
+        assert res.metrics["segments"][1]["used_tail"] is True
+
+        raw_out = root / "mixed.f32"
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-i", str(out_wav), "-ac", "2", "-ar", str(sr), "-f", "f32le", "-c:a", "pcm_f32le", str(raw_out)],
+            check=True,
+        )
+        pcm = np.fromfile(str(raw_out), dtype=np.float32).reshape(-1, 2)
+        rms = lambda t0, t1: float(np.sqrt(np.mean(pcm[int(t0 * sr) : int(t1 * sr)] ** 2)))
+        r_open = rms(0.6, 1.1)     # non-speaking inside intro
+        r_duck = rms(1.9, 2.7)     # speaking inside intro -> ducked -8 dB
+        r_gap = rms(5.8, 7.2)      # quiet middle gap -> true silence
+        r_outro = rms(9.0, 10.5)   # outro active
+        assert r_open > 0.01 and r_outro > 0.01, (r_open, r_outro)
+        assert r_gap < 1e-5, f"Middle gap not silent: {r_gap}"
+        duck_db = 20.0 * np.log10((r_duck + 1e-12) / (r_open + 1e-12))
+        assert -9.5 <= duck_db <= -6.5, f"Expected ~-8dB voice ducking, got {duck_db:.2f} dB"
+
+
+def test_reusable_invalidates_on_new_card_and_export_preserves_recorded_bgm_spec() -> None:
+    """Regression tests for CR P0 #1 (card overlay cache invalidation) and P0 #2 (recorded_spec reuse in final_export)."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td).resolve()
+        media, episode = _stage_tiny_episode(root)
+        sr = 48000
+        bgm_wav = root / "bed.wav"
+        raw = root / "bed.f32"
+        t = np.arange(sr * 3, dtype=np.float32) / sr
+        sig = (0.12 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+        np.column_stack([sig, sig]).tofile(str(raw))
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", str(raw), "-c:a", "pcm_s24le", str(bgm_wav)],
+            check=True,
+        )
+
+        # 1. Finalize with a custom multi-segment BGM spec (using noop denoise for speed)
+        base = load_audio_spec(
+            "outdoor-run",
+            bgm_segments=[
+                {
+                    "label": "intro",
+                    "path": str(bgm_wav),
+                    "start_s": 0.0,
+                    "end_s": 4.0,
+                    "target_lufs": -26.0,
+                    "duck_db": -6.0,
+                    "fade_in_s": 0.2,
+                    "fade_out_s": 0.2,
+                }
+            ],
+        )
+        fast_bgm_spec = AudioPipelineSpec(
+            profile=base.profile,
+            description=base.description,
+            stages=tuple(StageSpec("denoise", True, {"engine": "noop"}) if s.name == "denoise" else s for s in base.stages),
+            sample_rate=base.sample_rate,
+            abitrate=base.abitrate,
+        )
+        fin1 = audio_pipeline.run_finalize(media, fast_bgm_spec, log_wall=False)
+        assert audio_pipeline.final_audio_reusable(media, fast_bgm_spec)
+
+        # P0 #2: recorded_spec preserves full BGM segments, and final_export without explicit audio flags reuses it without wiping BGM!
+        restored = audio_pipeline.recorded_spec(media)
+        assert restored is not None and restored.config_hash() == fast_bgm_spec.config_hash()
+        assert restored.stage("bgm").enabled is True and len(restored.stage("bgm").params["segments"]) == 1
+
+        out_mp4 = media / "2026-01-02-run-final.mp4"
+        with patch.object(audio_pipeline, "run_finalize", side_effect=AssertionError("should reuse recorded BGM audio")):
+            rc = final_export.main(
+                [
+                    "--media-dir", str(media),
+                    "--episode-dir", str(episode),
+                    "--out", str(out_mp4),
+                    "--confirmed",
+                    "--test-codec", "libx264",
+                ]
+            )
+        assert rc == 0 and out_mp4.is_file()
+
+        # P0 #1: Registering a graphic overlay card AFTER finalize MUST invalidate final_audio_reusable!
+        table = edl.load_media(media)
+        edl.add_overlay(
+            table,
+            {"asset": "overlays/card-1.mov", "role": "graphic", "program_start_s": 1.5, "program_end_s": 3.0},
+            expect_duration_s=edl.program_duration(table),
+        )
+        edl.save(media, table)
+        assert not audio_pipeline.final_audio_reusable(media, fast_bgm_spec)
+
+        # Re-finalizing reuses denoise/dynamics/de_event cache while re-running sfx -> bgm -> loudnorm
+        fin2 = audio_pipeline.run_finalize(media, fast_bgm_spec, log_wall=False)
+        by_name = {s.name: s for s in fin2.stages}
+        assert by_name["denoise"].cached is True
+        assert by_name["sfx"].cached is False
+        assert by_name["sfx"].metrics["card_sfx_count"] == 1
+        assert audio_pipeline.final_audio_reusable(media, fast_bgm_spec)
+
+        # Verify overlay sfx=False is preserved by program_edl.add_overlay and disables cue
+        edl.add_overlay(
+            table,
+            {"asset": "overlays/card-1.mov", "role": "graphic", "program_start_s": 1.5, "program_end_s": 3.0, "sfx": False},
+            expect_duration_s=edl.program_duration(table),
+        )
+        edl.save(media, table)
+        assert not audio_pipeline.final_audio_reusable(media, fast_bgm_spec)
+        assert AudioContext.from_media_dir(media).card_cue_times_s() == []
+
+
 if __name__ == "__main__":
     test_spec_profiles_and_overrides()
     test_engine_registry()
@@ -587,4 +892,7 @@ if __name__ == "__main__":
     test_xfade_still_source_invalidation_and_words_schema()
     test_recorded_profile_preserved_on_export()
     test_segment_bgm_spec_defaults_soft_knee_and_ramps()
+    test_card_sfx_mixing_speech_ducking_and_toggle()
+    test_bgm_library_chapter_plan_multi_segment_and_no_bgm()
+    test_reusable_invalidates_on_new_card_and_export_preserves_recorded_bgm_spec()
     print("ok test_audio_pipeline")
