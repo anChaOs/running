@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-29-sick-running/
 
 - YouTube：https://youtu.be/QdnVNyuezjc
 - Bilibili：https://www.bilibili.com/video/BV1QP2AzFEsh
-- 抖音：
+- 抖音：https://v.douyin.com/wTdjx1vkkJw/
