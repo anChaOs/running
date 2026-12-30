@@ -25,4 +25,4 @@ media: ~/Movies/running-content/2026-12-30-shopping-vs-running/
 
 - YouTube：https://youtu.be/LQl5OHHnH90
 - Bilibili：https://www.bilibili.com/video/BV1N126zoEb8
-- 抖音：
+- 抖音：https://v.douyin.com/aqTP0X2FmH4/
