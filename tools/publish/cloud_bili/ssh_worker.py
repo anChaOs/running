@@ -605,7 +605,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--limit", type=int, default=6)
     ap.add_argument("--dl-workers", type=int, default=DEFAULT_DL_WORKERS)
     ap.add_argument("--dl-chunk-mib", type=int, default=DEFAULT_DL_CHUNK_MIB)
-    ap.add_argument("--retries", type=int, default=3)
+    ap.add_argument("--retries", type=int, default=bu.DEFAULT_RETRIES)
     ap.add_argument("--run-id", default="")
     ap.add_argument("--keep-staging", action=argparse.BooleanOptionalAction, default=True)
     return ap.parse_args(argv)
