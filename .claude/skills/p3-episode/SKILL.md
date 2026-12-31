@@ -100,6 +100,7 @@ description: 一期跑步视频的调度入口、产物总序与全局协议真�
 | 只换封面 | 自拍 + 封面句 | `p3-cover` |
 | 剪映短片 | HUD alpha | `p3-jianying` |
 | 满 7 天归档 | 满 7 天本地媒体目录 | `p3-archive` |
+| 分环节派子代理 | 任意阶段需委派外部 CLI（`codex`/`claude`/`grok`/`agy`） | `p3-workers`（`tools/workers/run_worker.py`，主控单写共享台账） |
 
 用户没说目标时，列出已有产物和缺的阶段，请他们选今天停在哪一步。
 
