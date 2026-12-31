@@ -6,6 +6,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 from datetime import datetime
 from datetime import timezone
 from pathlib import Path
@@ -16,6 +17,11 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY = "temperature_2m,apparent_temperature,relative_humidity_2m"
+ARCHIVE_LAG_DAYS = 5
+
+
+def _today_shanghai() -> date:
+    return datetime.now(SHANGHAI).date()
 
 
 def _get_json(url: str) -> dict:
@@ -53,23 +59,24 @@ def fetch_hourly_weather(lat: float, lon: float, start: datetime, end: datetime)
         start = start.replace(tzinfo=timezone.utc)
     if end.tzinfo is None:
         end = end.replace(tzinfo=timezone.utc)
-    start_d = start.astimezone(SHANGHAI).date().isoformat()
-    end_d = end.astimezone(SHANGHAI).date().isoformat()
-    query = {
-        "latitude": f"{lat:.4f}",
-        "longitude": f"{lon:.4f}",
-        "start_date": start_d,
-        "end_date": end_d,
-        "hourly": HOURLY,
-        "timezone": "Asia/Shanghai",
-    }
-    archive = f"{ARCHIVE_URL}?{urllib.parse.urlencode(query)}"
-    try:
-        rows = _parse_hours(_get_json(archive))
-        if rows:
-            return rows
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        print(f"Open-Meteo archive failed: {exc}")
+    start_date = start.astimezone(SHANGHAI).date()
+    end_date = end.astimezone(SHANGHAI).date()
+    if (_today_shanghai() - end_date).days > ARCHIVE_LAG_DAYS:
+        query = {
+            "latitude": f"{lat:.4f}",
+            "longitude": f"{lon:.4f}",
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "hourly": HOURLY,
+            "timezone": "Asia/Shanghai",
+        }
+        archive = f"{ARCHIVE_URL}?{urllib.parse.urlencode(query)}"
+        try:
+            rows = _parse_hours(_get_json(archive))
+            if rows:
+                return rows
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            print(f"Open-Meteo archive failed: {exc}")
     forecast_q = {
         "latitude": f"{lat:.4f}",
         "longitude": f"{lon:.4f}",

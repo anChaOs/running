@@ -904,6 +904,38 @@ class BilibiliUploadTests(unittest.TestCase):
         self.assertEqual(session.payload["tid"], 137)
         self.assertEqual(session.payload["copyright"], 2)
 
+    def test_retry_defaults_and_jittered_backoff_schedule(self) -> None:
+        self.assertEqual(bilibili_upload.DEFAULT_RETRIES, 6)
+        args = bilibili_upload.build_parser().parse_args(["--media-dir", "/tmp/demo"])
+        self.assertEqual(args.retries, 6)
+
+        with mock.patch("bilibili_upload.random.uniform", return_value=1.0):
+            delays = [bilibili_upload._retry_delay(i) for i in range(1, 7)]
+        self.assertEqual(delays, [3.0, 6.0, 12.0, 24.0, 45.0, 45.0])
+
+        for attempt in range(1, 7):
+            expected_base = min(3.0 * (2 ** (attempt - 1)), 45.0)
+            sample = bilibili_upload._retry_delay(attempt)
+            self.assertGreaterEqual(sample, expected_base * 0.75)
+            self.assertLessEqual(sample, expected_base * 1.25)
+
+        calls = 0
+
+        def flaky() -> str:
+            nonlocal calls
+            calls += 1
+            if calls <= 3:
+                raise RuntimeError("transient")
+            return "ok"
+
+        with (
+            mock.patch("bilibili_upload.random.uniform", return_value=1.0),
+            mock.patch("bilibili_upload.time.sleep") as sleep,
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(bilibili_upload._retry_call("chunk 1/1", 6, flaky), "ok")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [3.0, 6.0, 12.0])
+
 
 if __name__ == "__main__":
     unittest.main()

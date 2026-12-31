@@ -11,6 +11,7 @@ import argparse
 import base64
 import json
 import queue
+import random
 import re
 import sys
 import time
@@ -52,6 +53,10 @@ COPYRIGHT = 1
 TITLE_MAX = 80
 TAG_MAX_COUNT = 10
 TAG_MAX_LEN = 20
+DEFAULT_RETRIES = 6
+RETRY_BASE_DELAY_S = 3.0
+RETRY_MAX_DELAY_S = 45.0
+RETRY_JITTER_RANGE = (0.75, 1.25)
 _TIMELINE_END = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})  END\s+(?P<step>\S+)(?:\s+(?P<rest>.*))?$"
 )
@@ -529,6 +534,11 @@ def ensure_http_ok(response: Any, what: str) -> None:
         raise RuntimeError(f"{what} failed: HTTP {status} {text[:300]}")
 
 
+def _retry_delay(attempt: int) -> float:
+    base = min(RETRY_BASE_DELAY_S * (2 ** (attempt - 1)), RETRY_MAX_DELAY_S)
+    return base * random.uniform(*RETRY_JITTER_RANGE)
+
+
 def _retry_call(label: str, retries: int, fn: Callable[[], Any]) -> Any:
     """retries 是失败后的额外次数。第一次不算重试。"""
     if retries < 0:
@@ -540,13 +550,20 @@ def _retry_call(label: str, retries: int, fn: Callable[[], Any]) -> Any:
             return fn()
         except Exception as exc:
             last_exc = exc
-            print(
-                f"{label} attempt {attempt} failed: {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
             if attempt < attempts:
-                time.sleep(min(2 ** (attempt - 1), 8))
+                delay = _retry_delay(attempt)
+                print(
+                    f"{label} attempt {attempt}/{attempts} failed: {exc} (retrying in {delay:.1f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(delay)
+            else:
+                print(
+                    f"{label} attempt {attempt}/{attempts} failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
     assert last_exc is not None
     raise last_exc
 
@@ -874,7 +891,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cookie", type=Path, default=DEFAULT_COOKIE, help="biliup cookies.json")
     parser.add_argument("-l", "--line", default="bda2", choices=tuple(LINES), help="UPOS 线路，默认 bda2")
     parser.add_argument("--limit", type=int, default=6, help="分片并发，默认 6")
-    parser.add_argument("--retries", type=int, default=3, help="分片或合并失败后的额外重试次数，默认 3")
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRIES,
+        help=f"分片或合并失败后的额外重试次数，默认 {DEFAULT_RETRIES}",
+    )
     parser.add_argument("--dry-run", action="store_true", help="只打印检查，不上传、不改 logs")
     return parser
 

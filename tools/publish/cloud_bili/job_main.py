@@ -7,7 +7,7 @@ Environment variables (overridable via CLI flags):
   BILI_COOKIE_FILE   biliup cookies.json path, default "/secrets/bili/cookies.json"
   BILI_LINE          UPOS line, default "ws" (us-west1 -> upcdntxa)
   BILI_LIMIT         Concurrent chunk upload workers, default "6"
-  BILI_RETRIES       Extra attempts after a chunk or merge failure, default "3"
+  BILI_RETRIES       Extra attempts after a chunk or merge failure, default "6"
   BILI_RUN_ID        Echoed into the result JSON. bili_metadata.json run_id wins.
   BILI_KEEP_STAGING  "1" / "true" to keep staging files after success (default true)
 """
@@ -128,7 +128,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--cookie-file", default=os.environ.get("BILI_COOKIE_FILE", "/secrets/bili/cookies.json"))
     ap.add_argument("--line", default=os.environ.get("BILI_LINE", "ws"))
     ap.add_argument("--limit", type=int, default=int(os.environ.get("BILI_LIMIT", "6")))
-    ap.add_argument("--retries", type=int, default=int(os.environ.get("BILI_RETRIES", "3")))
+    ap.add_argument("--retries", type=int, default=int(os.environ.get("BILI_RETRIES", str(bu.DEFAULT_RETRIES))))
     ap.add_argument(
         "--keep-staging",
         action="store_true",
