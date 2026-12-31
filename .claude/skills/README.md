@@ -33,6 +33,7 @@
   p3-publish-report  published 后立刻出单屏 HTML 报告并一并同步 Drive
   p3-jianying        60–90 秒剪映短视频，不走全长脚本
   p3-archive         满 7 天的本地素材搬到 Passport running-content/YYYYMM/
+  p3-workers         异构子代理（codex/claude/grok/agy）统一非交互派发、常用组合与追溯协议
 ```
 
 ## 产物总序（简表，详见 `p3-episode`）

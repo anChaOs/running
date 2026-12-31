@@ -15,6 +15,7 @@
 | `p3-bilibili` / `p3-youtube` | 独立上传拿平台链接 | BV / YouTube URL |
 | `p3-cover` / `p3-qc` | 封面、补充核对 | 封面 / QC |
 | `p3-jianying` / `p3-archive` | 短视频剪辑、满 7 天归档 | 剪映工程 / Passport |
+| `p3-workers` | 主控无关的异构子代理派发与常用组合（`codex`/`claude`/`grok`/`agy`） | `logs/workers/`、`logs/workers-trace.*` |
 
 ## 总序
 
